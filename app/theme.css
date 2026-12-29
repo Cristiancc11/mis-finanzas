@@ -891,9 +891,19 @@ html.fp-react-cardlist #debt-list { display: none; }
 .install-steps-card button, .load-error-card button { width: 100%; min-height: 46px; background: var(--brand) !important; color: #fff !important; border: 0 !important; border-radius: 12px !important; font-weight: 650; font-size: 15px; cursor: pointer; }
 .load-error { background: var(--bg-secondary); }
 @media (max-width: 560px) { .update-banner { left: 12px; right: 12px; transform: none; bottom: calc(16px + env(safe-area-inset-bottom, 0px)); justify-content: space-between; border-radius: 16px; } }
-/* Dentro de la app instalada: respeta el notch y evita la selección accidental de botones al tocar */
+/* <body> no debe ser un contenedor de desplazamiento aparte: con overflow-x: hidden lo era, y eso anulaba "position: sticky" y, junto con
+   overscroll-behavior en body, dejaba la app instalada sin poder deslizarse. clip recorta igual sin crear ese contenedor. */
+@supports (overflow: clip) { body, body > .wrapper { overflow-x: clip !important; } }
+@media (max-width: 768px) {
+  /* El menú acompaña al deslizar: antes había que volver hasta arriba para cambiar de sección */
+  .menu-toggle-btn { position: sticky !important; top: max(8px, env(safe-area-inset-top, 0px)); z-index: 90; background: linear-gradient(135deg, rgba(127, 119, 221, .12), rgba(29, 158, 117, .10)), var(--bg-primary) !important; }
+  /* Alto real de la pantalla: con 100vh el final del menú quedaba debajo de las barras del celular */
+  @supports (height: 100dvh) { .side-menu { height: 100dvh !important; } }
+}
+/* Dentro de la app instalada: respeta el notch y evita la selección accidental de botones al tocar.
+   No poner overscroll-behavior en body: bloquea el desplazamiento de toda la página. */
 @media (display-mode: standalone) {
-  body { padding-top: max(var(--fp-pt, 0px), env(safe-area-inset-top, 0px)); overscroll-behavior-y: contain; }
+  body { padding-top: max(8px, env(safe-area-inset-top, 0px)) !important; }
   button, .fin-tab, .side-menu-item, .quick-action { -webkit-user-select: none; user-select: none; -webkit-tap-highlight-color: transparent; }
 }
 
