@@ -4,7 +4,7 @@
 
 type Rec = Record<string, unknown>;
 export interface AmountItem { amount?: number | string; frequency?: string; [k: string]: unknown }
-export interface InstallmentInfo { groupId?: unknown; total?: number; originalTotal?: number; cuotaAmount?: number; interestRate?: number; hasInterest?: boolean }
+export interface InstallmentInfo { groupId?: unknown; total?: number; originalTotal?: number; cuotaAmount?: number; interestRate?: number; hasInterest?: boolean; cardAmount?: number }
 export interface TxLike { cardId?: unknown; installment?: InstallmentInfo; amount?: number | string | null; cashback?: number | string | null; category?: string; payCardId?: unknown; date?: string; desc?: string; [k: string]: unknown }
 export interface CoreState {
   incomes?: AmountItem[];
@@ -23,6 +23,27 @@ export interface CoreState {
 export function num(v: unknown): number {
   const n = typeof v === 'number' ? v : parseFloat(String(v ?? ''));
   return Number.isFinite(n) ? n : 0;
+}
+/** Dinero escrito como texto en un extracto → número. En Colombia "45.000" son cuarenta y cinco mil (antes se leía como 45) y
+ *  "1.234.567" es más de un millón (antes, 1,23). Reconoce "1.234,56", "1,234.56", "$ 45.000", "(45.000)" y "45.000-" (negativos).
+ *  Un separador repetido, o seguido de exactamente 3 cifras, es de miles; si no, es decimal. Devuelve null si no hay número. */
+export function parseMoney(value: unknown): number | null {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  let s = String(value ?? '').replace(/[−–]/g, '-').replace(/\s|\u00a0|\$|cop/gi, '');
+  if (!/\d/.test(s)) return null;
+  const negative = /^\(.*\)$/.test(s) || s.startsWith('-') || s.endsWith('-');
+  s = s.replace(/[^\d.,]/g, '');
+  const dot = s.lastIndexOf('.'), comma = s.lastIndexOf(',');
+  if (dot >= 0 && comma >= 0) {
+    const dec = dot > comma ? '.' : ',';
+    s = s.split(dec === '.' ? ',' : '.').join('').replace(dec, '.');
+  } else if (dot >= 0 || comma >= 0) {
+    const parts = s.split(dot >= 0 ? '.' : ',');
+    const thousands = parts.length > 2 || (parts[1].length === 3 && parts[0].length >= 1 && parts[0].length <= 3 && parts[0] !== '0');
+    s = thousands ? parts.join('') : parts.join('.');
+  }
+  const n = parseFloat(s);
+  return Number.isFinite(n) ? (negative ? -n : n) : null;
 }
 const sum = (items: AmountItem[] | undefined, key = 'amount'): number => (items || []).reduce((s, i) => s + num(i[key]), 0);
 
@@ -103,6 +124,11 @@ export function incomeBaseline(state: CoreState, month: string, recurring: numbe
   if (prev.length > 0) return prev.reduce((a, b) => a + b, 0) / prev.length;
   return monthIncome(state, month, now);
 }
+/** Patrimonio neto: bolsillos − saldo de tarjetas − deudas personales pendientes (lo que te deben no se suma hasta que te pagan). */
+export function netWorth(state: CoreState & { myDebts?: { paid?: boolean; totalAmount?: unknown; payments?: { amount?: unknown }[] }[] }): number {
+  const owed = (state.myDebts || []).filter((d) => !d.paid).reduce((s, d) => s + Math.max(0, num(d.totalAmount) - (d.payments || []).reduce((a, p) => a + num(p.amount), 0)), 0);
+  return (state.pockets || []).reduce((s, p) => s + num(p.amount), 0) - (state.debts || []).reduce((s, d) => s + num(d.balance), 0) - owed;
+}
 export const coverageMonths = (savings: number, monthlyExpense: number): number | null => (monthlyExpense > 0 ? savings / monthlyExpense : null);
 
 export interface Annual { income: number; expense: number; savings: number; netWorthIn12: number }
@@ -143,6 +169,33 @@ export function nextCutoff(cutoffDay: number, now: Date = new Date()): { date: D
   let date = clampedDate(now.getFullYear(), now.getMonth(), cutoffDay);
   if (today > date) date = clampedDate(now.getFullYear(), now.getMonth() + 1, cutoffDay);
   return { date, daysLeft: Math.round((date.getTime() - today.getTime()) / 86400000) };
+}
+/** Fecha en formato AAAA-MM-DD según el reloj del usuario (toISOString() da la de Londres: después de las 7 p. m. en Bogotá ya es "mañana"). */
+export const dayKey = (d: Date): string => `${monthKey(d)}-${String(d.getDate()).padStart(2, '0')}`;
+
+/** Mes al que cuenta un ingreso según su día de pago. 'auto': del 26 en adelante cuenta para el mes siguiente. El límite es fijo: antes
+ *  dependía de los días del mes ("los últimos 5"), y un pago el 26 caía en marzo dos veces y en febrero ninguna. */
+export function accountingMonth(year: number, month0: number, paymentDay: number, assignment = 'auto'): string {
+  const next = assignment === 'next' || (assignment !== 'same' && num(paymentDay) >= 26);
+  return monthKey(new Date(year, month0 + (next ? 1 : 0), 1));
+}
+
+/** Próxima vez que ocurre un recordatorio (hoy cuenta) y días que faltan; null si ya pasó. Un día 29, 30 o 31 cae en el último día de
+ *  los meses que no lo tienen (antes saltaba al mes siguiente) y uno mensual no aparece antes de la fecha en que empieza. */
+export function nextReminder(r: { date?: string; recurring?: string } | null | undefined, now: Date = new Date()): { date: Date; daysUntil: number } | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec((r && r.date) || '');
+  if (!r || !m) return null;
+  const y = +m[1], mo = +m[2] - 1, day = +m[3];
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const start = clampedDate(y, mo, day);
+  let date = start;
+  if (r.recurring === 'monthly' && start < today) date = nextCutoff(day, now).date;
+  else if (r.recurring === 'yearly') {
+    date = clampedDate(today.getFullYear(), mo, day);
+    if (date < today) date = clampedDate(today.getFullYear() + 1, mo, day);
+  }
+  if (date < today) return null;
+  return { date, daysUntil: Math.round((date.getTime() - today.getTime()) / 86400000) };
 }
 export const utilization = (balance: number, limit: number): number => (limit > 0 ? (balance / limit) * 100 : 0);
 
@@ -187,6 +240,12 @@ export function installmentOutstandingPrincipal(total: number, n: number, ratePc
 }
 
 // ---------------------------------------------------------------- cuotas por tarjeta
+/** Lo que una cuota le carga a la tarjeta. En compras compartidas o prestadas es más que `amount`, que es solo TU parte. */
+export const installmentCharge = (t: TxLike): number => {
+  const ins = t.installment;
+  if (ins && num(ins.cardAmount) > 0) return num(ins.cardAmount);
+  return num(t.amount) || num(ins && ins.cuotaAmount);
+};
 export interface InstallmentGroup {
   groupId: unknown; desc: string; originalTotal: number; totalCuotas: number; cuotaAmount: number; interestRate: number; hasInterest: boolean;
   cuotasPaid: number; cuotasPending: number; currentIndex: number; currentMonthCuota: number; pendingAmount: number;
@@ -221,7 +280,7 @@ export function cardInstallments(state: CoreState, cardId: unknown, now: Date = 
       if (txMonth < cur) g.cuotasPaid++;
       else {
         g.cuotasPending++;
-        const real = num(t.amount) || num(ins.cuotaAmount);   // monto real de ESA cuota (la última puede diferir por redondeo)
+        const real = installmentCharge(t);   // lo que ESA cuota le carga a la tarjeta (la última puede diferir por redondeo)
         g.pendingAmount += real;
         if (txMonth === cur) g.currentMonthCuota += real;
       }
@@ -270,6 +329,45 @@ export function cardBalanceAfterEdit(balance: number, oldCharge: number, newChar
   return Math.max(0, num(balance) - num(oldCharge) + num(newCharge));
 }
 
+export interface CutoffPayment {
+  target: number; locked: number; optimizable: number; canReachTarget: boolean; needsPayment: boolean; payment: number;
+  /** Utilización que queda DESPUÉS de hacer el pago recomendado. */
+  resultUtilization: number;
+}
+/** Cuánto pagar antes del corte para que el saldo reportado quede en tu objetivo de utilización.
+ *  Lo que se reporta es TODO el saldo, incluidas las cuotas futuras: hay que bajar (saldo − objetivo), con tope en lo que se puede pagar.
+ *  Antes se restaba el objetivo solo a la parte optimizable, y quien tenía cuotas pagaba de menos y quedaba por encima de su meta
+ *  (cupo 10 M, objetivo 3 %, saldo 1 M con 200 mil en cuotas futuras: recomendaba 500 mil y quedaba en 5 %; lo correcto son 700 mil). */
+export function cutoffPayment(i: { balance: number; limit: number; targetPct: number; lockedRaw?: number; canPrepay?: boolean; monthInstallments?: number }): CutoffPayment {
+  const balance = Math.max(0, num(i.balance)), limit = Math.max(0, num(i.limit));
+  const target = (limit * num(i.targetPct)) / 100;
+  const locked = i.canPrepay ? 0 : Math.min(Math.max(0, num(i.lockedRaw)), balance);
+  const optimizable = balance - locked;
+  const needsPayment = limit > 0 && optimizable >= 1 && balance - target >= 1;
+  let payment = needsPayment ? Math.min(optimizable, balance - target) : 0;
+  if (needsPayment) payment = Math.min(balance, Math.max(payment, num(i.monthInstallments)));   // nunca menos que la cuota obligatoria del mes
+  return { target, locked, optimizable, canReachTarget: locked <= target, needsPayment, payment, resultUtilization: limit > 0 ? ((balance - payment) / limit) * 100 : 0 };
+}
+
+/** Saldo de la tarjeta al deshacer un pago. Si pagaste de más (500 mil sobre un saldo de 300 mil), al borrar el pago vuelven los 300 mil
+ *  que de verdad se descontaron (`payApplied`), no los 500 mil. Los pagos antiguos no guardan ese dato: se usa el monto. */
+export const balanceAfterPaymentUndo = (balance: number, tx: { amount?: unknown; payApplied?: unknown }): number =>
+  num(balance) + (tx.payApplied === undefined || tx.payApplied === null ? num(tx.amount) : num(tx.payApplied));
+
+/** % de cashback de un movimiento guardado. El cashback se calcula sobre lo cargado a la tarjeta, no sobre tu parte: dividir por tu parte
+ *  duplicaba el cashback cada vez que se editaba un gasto compartido y lo dejaba en cero en uno prestado. */
+export function cashbackPercentOf(t: TxLike & { isShared?: boolean; isLent?: boolean; totalAmount?: unknown }): number {
+  const base = txCardImpact(t);
+  return base > 0 ? (num(t.cashback) / base) * 100 : 0;
+}
+
+/** La tasa de una tarjeta se guarda en % efectivo anual, pero el formulario de edición la pedía "mensual": quien escribió 2,5 quedó con
+ *  2,5 % ANUAL. Ninguna tarjeta colombiana cobra 5 % anual o menos, así que ese rango solo puede ser una tasa mensual: se convierte. */
+export function cardRateToAnnual(rate: number): number {
+  const r = num(rate);
+  return r > 0 && r <= 5 ? Math.round((Math.pow(1 + r / 100, 12) - 1) * 10000) / 100 : r;
+}
+
 /** Lo que cada persona YA pagó de un gasto compartido: deudas pagadas completas + abonos parciales de las no pagadas. */
 export function paidByPerson(debts: { txId?: unknown; name?: string; amount?: number | string; paid?: boolean; payments?: { amount?: number | string }[] }[], txId: unknown): Record<string, number> {
   const out: Record<string, number> = {};
@@ -282,28 +380,78 @@ export function paidByPerson(debts: { txId?: unknown; name?: string; amount?: nu
 }
 
 // ---------------------------------------------------------------- rendimientos
-export const UVT_2026 = 52374;
-export interface Returns {
-  dailyGross: number; annualGross: number; monthlyGross: number; monthlyTax: number; annualTax: number;
-  monthlyNet: number; annualNet: number; withholding: boolean; netAnnualRate: number; project: (months: number) => number;
+/** Valor de la UVT por año (DIAN). 2027: Resolución 000045 del 23 de diciembre de 2026. Cada diciembre hay que agregar la del año siguiente. */
+export const UVT: Record<number, number> = { 2025: 49799, 2026: 52374, 2027: 55673 };
+/** UVT de un año; si todavía no está en la tabla, la más reciente que se conozca. */
+export function uvtFor(year: number): number {
+  const known = Object.keys(UVT).map(Number).sort((a, b) => a - b);
+  return UVT[year] ?? UVT[known.filter((y) => y <= year).pop() ?? known[0]];
 }
-/** Rendimiento de ahorros a tasa E.A. con retención del 7 % (sobre el total) si el rendimiento diario supera 0,055 UVT.
- *  `monthlyContribution`: aporte mensual (al final de cada mes) usado por `project`. */
-export function returnsProjection(principal: number, annualRatePct: number, monthlyContribution = 0, uvt = UVT_2026): Returns | null {
-  const r = num(annualRatePct) / 100;
-  const p = num(principal);
-  if (r === 0 || p === 0) return null;
-  const annualGross = p * r;
-  const dailyGross = annualGross / 365;
-  const withholding = dailyGross > uvt * 0.055;
-  const monthlyTax = withholding ? dailyGross * 30 * 0.07 : 0;
-  const annualTax = withholding ? dailyGross * 365 * 0.07 : 0;
-  const monthlyGross = p * (Math.pow(1 + r, 1 / 12) - 1);
-  const annualNet = annualGross - annualTax;
-  const netAnnualRate = annualNet / p;
-  const eM = Math.pow(1 + netAnnualRate, 1 / 12) - 1;
-  const project = (months: number): number => { let b = p; for (let i = 0; i < months; i++) b = b * (1 + eM) + monthlyContribution; return b; };
-  return { dailyGross, annualGross, monthlyGross, monthlyTax, annualTax, monthlyNet: monthlyGross - monthlyTax, annualNet, withholding, netAnnualRate, project };
+/** Tasa efectiva anual (%) → tasa equivalente por `days` días. Dividir la E.A. entre 365 exagera lo que rinde cada día. */
+export const rateForDays = (annualRatePct: number, days: number): number => Math.pow(1 + num(annualRatePct) / 100, days / 365) - 1;
+export const RETENTION = 0.07;
+export const RETENTION_UVT = 0.055;
+
+export interface SavingsGroup { principal: number; rate: number }   // dinero en una misma entidad, con su tasa E.A. promedio
+/** Agrupa los bolsillos por entidad, porque la retención la calcula cada entidad sobre lo que ella te paga en el día.
+ *  Si algún bolsillo tiene su propia tasa se usan esas tasas; si ninguno tiene, la tasa general se aplica a todo menos al efectivo. */
+export function savingsGroups(pockets: { amount?: unknown; rate?: unknown; bank?: unknown; isCash?: unknown }[], fallbackRate: number): { groups: SavingsGroup[]; idle: number; ownRates: boolean } {
+  const isCash = (p: { bank?: unknown; isCash?: unknown }) => !!p.isCash || p.bank === 'cash';
+  const list = (pockets || []).filter((p) => num(p.amount) > 0);
+  const ownRates = list.some((p) => !isCash(p) && num(p.rate) > 0);
+  const by = new Map<string, { principal: number; daily: number }>();
+  let idle = 0;
+  for (const p of list) {
+    const rate = isCash(p) ? 0 : ownRates ? num(p.rate) : num(fallbackRate);
+    if (rate <= 0) { idle += num(p.amount); continue; }
+    const key = String(p.bank || 'generic');
+    const g = by.get(key) || { principal: 0, daily: 0 };
+    g.principal += num(p.amount); g.daily += num(p.amount) * rateForDays(rate, 1);
+    by.set(key, g);
+  }
+  const groups = [...by.values()].map((g) => ({ principal: g.principal, rate: (Math.pow(1 + g.daily / g.principal, 365) - 1) * 100 }));
+  return { groups, idle, ownRates };
+}
+
+export interface Returns {
+  principal: number; idle: number; dailyGross: number; dailyNet: number; annualGross: number; monthlyGross: number; monthlyNet: number; annualNet: number; annualTax: number;
+  withholding: boolean; averageRate: number; netAnnualRate: number; project: (months: number, monthlyContribution?: number) => number;
+}
+/** Lo que rinden tus ahorros. El 7 % de retención se aplica al TOTAL del rendimiento del día de cada entidad cuando llega a 0,055 UVT.
+ *  `project` compone mes a mes y vuelve a revisar ese tope: si tu saldo crece y lo cruza, la retención empieza a descontarse desde ahí.
+ *  Los aportes entran al final de cada mes en la entidad donde más tienes; el dinero sin tasa se queda igual. */
+export function savingsReturns(groups: SavingsGroup[], idle = 0, uvt = uvtFor(new Date().getFullYear())): Returns | null {
+  const gs = (groups || []).filter((g) => num(g.principal) > 0 && num(g.rate) > 0);
+  if (!gs.length) return null;
+  const threshold = uvt * RETENTION_UVT;
+  const daily = (p: number, rate: number) => { const i = rateForDays(rate, 1); const taxed = p * i >= threshold; return { gross: p * i, taxed, net: taxed ? i * (1 - RETENTION) : i }; };
+  const grow = (p: number, net: number, days: number) => p * (Math.pow(1 + net, days) - 1);
+  const principal = gs.reduce((a, g) => a + g.principal, 0);
+  let dailyGross = 0, dailyNet = 0, annualGross = 0, annualNet = 0, monthlyGross = 0, monthlyNet = 0, withholding = false;
+  for (const g of gs) {
+    const d = daily(g.principal, g.rate);
+    dailyGross += d.gross; dailyNet += g.principal * d.net; withholding = withholding || d.taxed;
+    annualGross += (g.principal * g.rate) / 100; annualNet += grow(g.principal, d.net, 365);
+    monthlyGross += g.principal * rateForDays(g.rate, 365 / 12); monthlyNet += grow(g.principal, d.net, 365 / 12);
+  }
+  const project = (months: number, monthlyContribution = 0): number => {
+    const b = gs.map((g) => ({ ...g }));
+    const main = b.reduce((m, g) => (g.principal > m.principal ? g : m), b[0]);
+    for (let i = 0; i < months; i++) {
+      for (const g of b) g.principal += grow(g.principal, daily(g.principal, g.rate).net, 365 / 12);
+      main.principal += num(monthlyContribution);
+    }
+    return num(idle) + b.reduce((a, g) => a + g.principal, 0);
+  };
+  return { principal, idle: num(idle), dailyGross, dailyNet, annualGross, monthlyGross, monthlyNet, annualNet, annualTax: annualGross - annualNet, withholding,
+    averageRate: (annualGross / principal) * 100, netAnnualRate: annualNet / principal, project };
+}
+
+/** Avance de una meta. El % se redondeaba: con 99,6 % mostraba "100 %" y a la vez "Faltan…". Solo llega a 100 cuando de verdad se cumplió. */
+export function goalProgress(current: number, target: number): { pct: number; remaining: number; done: boolean } {
+  const c = num(current), t = num(target);
+  const done = t > 0 && c >= t;
+  return { pct: done ? 100 : t > 0 ? Math.max(0, Math.min(99, Math.floor((c / t) * 100))) : 0, remaining: Math.max(0, t - c), done };
 }
 
 // ---------------------------------------------------------------- presupuesto del mes nuevo
@@ -465,7 +613,7 @@ export function niceScale(min: number, max: number, target = 4): { min: number; 
 /** Puntos del historial de la TRM (fecha ISO → valor) de los últimos `days` días, en orden cronológico. */
 export function trmWindow(history: Record<string, number>, days: number, today: Date = new Date()): { dates: string[]; values: number[] } {
   const cutoff = new Date(today); cutoff.setDate(cutoff.getDate() - days);
-  const cutoffStr = cutoff.toISOString().split('T')[0];
+  const cutoffStr = dayKey(cutoff);
   const dates = Object.keys(history || {}).sort().filter((d) => d >= cutoffStr);
   return { dates, values: dates.map((d) => num(history[d])) };
 }
@@ -589,7 +737,7 @@ export const urgencyTone = (daysLeft: number): 'danger' | 'warning' | 'info' | '
 /** Lo que una compra "pesó" en la tarjeta: en cuotas, la cuota; en un gasto compartido o prestado, el TOTAL (la tarjeta se cargó por todo,
  *  no solo por tu parte); si no, el monto. */
 export function txCardImpact(t: TxLike & { installment?: unknown; isShared?: boolean; isLent?: boolean; totalAmount?: unknown }): number {
-  if (t.installment) return num(t.amount);
+  if (t.installment) return installmentCharge(t);
   if ((t.isShared || t.isLent) && t.totalAmount !== undefined && t.totalAmount !== null) return num(t.totalAmount);
   return num(t.amount);
 }
@@ -628,7 +776,11 @@ export function sanitizeState(state: CoreState): { fixes: number } {
   for (const k of ['pockets', 'debts', 'goals', 'incomes'] as const) if (!Array.isArray(s[k])) { s[k] = []; }
   for (const k of ['budgets', 'transactions', 'extraIncomes', 'monthlyIncomes'] as const) if (!s[k] || typeof s[k] !== 'object') { (s as Rec)[k] = {}; }
   (s.pockets || []).forEach((p) => { fixes += numFields(p as Rec, ['amount']); });
-  (s.debts || []).forEach((d) => { fixes += numFields(d as Rec, ['balance', 'payment', 'rate', 'cutoffDay', 'cashbackPercent']); });
+  (s.debts || []).forEach((d) => {
+    fixes += numFields(d as Rec, ['balance', 'payment', 'rate', 'cutoffDay', 'cashbackPercent']);
+    const annual = cardRateToAnnual(num(d.rate));
+    if (d.rate !== undefined && annual !== d.rate) { d.rate = annual; fixes++; }
+  });
   (s.goals || []).forEach((g) => { fixes += numFields(g as Rec, ['target', 'current']); });
   (s.incomes || []).forEach((i) => { fixes += numFields(i as Rec, ['amount']); });
   for (const m of Object.keys(s.monthlyIncomes || {})) (s.monthlyIncomes![m] || []).forEach((i) => { fixes += numFields(i as Rec, ['amount']); });

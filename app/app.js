@@ -31,88 +31,185 @@ let saveTimeout = null;
 let isLoadingFromCloud = false;
 
 // ============================================================
-// REFRESCO SUAVE AL VOLVER A LA APP (reemplaza al "fresh reload" de la v53)
-// Antes: si la pestaña estaba oculta más de 2 min, al volver se recargaba TODA la página
-// (se perdía la pestaña activa, el scroll y lo que se estaba escribiendo) y, además, al abrir
-// la app se recargaba una segunda vez. Ya no hace falta: los archivos llevan hash en el nombre.
-// Ahora, al volver tras un rato:
-//   1) se avisa si hay una versión nueva de la app (botón "Actualizar", sin forzar nada);
-//   2) se refrescan los datos en silencio, solo si es seguro (sin guardados pendientes,
-//      sin modales abiertos y sin que el usuario esté escribiendo).
+// SINCRONIZACIÓN (v120)
+// La app guarda primero en este equipo y luego en la nube, así funciona sin conexión. Por usuario se recuerda:
+//   · finanzaspro_sync       → de quién son los datos locales, si hay cambios sin subir (dirty) y qué versión de la nube se conoce (rev)
+//   · finanzaspro_sync_base  → copia de la última versión que este equipo y la nube tuvieron igual
+// Al guardar: si nadie más cambió la nube, se sube; si otro equipo guardó antes, se mezclan los cambios de ambos (src/core/sync.ts).
+// Antes: cerrar la app antes de 1,5 s, quedarse sin señal o tenerla abierta en dos equipos hacía perder registros en silencio.
 // ============================================================
-const FRESH_RELOAD_KEY = 'finanzaspro_last_hidden_at';   // se conserva el nombre para limpiar marcas viejas
-const SOFT_REFRESH_THRESHOLD_MS = 2 * 60 * 1000;         // 2 minutos
+const SYNC_META_KEY = 'finanzaspro_sync';
+const SYNC_BASE_KEY = 'finanzaspro_sync_base';
+const PROFILE_CACHE_KEY = 'finanzaspro_profile';
+const AUTH_TOKEN_KEY = 'sb-safxdvagmrkpkyzpghtt-auth-token';   // donde supabase-js guarda la sesión
+const nativeSetItem = Storage.prototype.setItem;
+const putLocal = (key, value) => nativeSetItem.call(localStorage, key, value);   // escribe sin disparar la sincronización
+const readJSON = (key) => { try { return JSON.parse(localStorage.getItem(key)); } catch (e) { return null; } };
+const hasContent = (d) => !!d && typeof d === 'object' && Object.keys(d).length > 0;
 
-function showUpdateBanner() {
-  if (document.getElementById('update-banner')) return;
-  const el = document.createElement('div');
-  el.id = 'update-banner';
-  el.className = 'update-banner';
-  el.setAttribute('role', 'status');
-  el.innerHTML = '<span>Hay una versión nueva de FinanzasPro.</span>' +
-    '<button type="button" class="update-banner-btn">Actualizar</button>' +
-    '<button type="button" class="update-banner-close" aria-label="Cerrar aviso">×</button>';
-  el.querySelector('.update-banner-btn').addEventListener('click', () => window.location.reload());
-  el.querySelector('.update-banner-close').addEventListener('click', () => el.remove());
-  document.body.appendChild(el);
+let localChanges = 0;        // cuenta los cambios hechos aquí: permite saber si hubo alguno mientras se subía el anterior
+let syncRunning = null;
+let syncRetryTimer = null;
+let syncRetryDelay = 5000;
+let lastPull = 0;
+
+const syncMeta = () => readJSON(SYNC_META_KEY) || {};
+const patchSyncMeta = (patch) => { try { putLocal(SYNC_META_KEY, JSON.stringify({ ...syncMeta(), ...patch })); } catch (e) {} };
+const hasPendingChanges = () => { const m = syncMeta(); return !!(m.dirty && currentUser && m.uid === currentUser.id); };
+const newRev = () => Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+const isNetworkError = (e) => navigator.onLine === false || /fetch|network|load failed|timeout|conex/i.test((e && e.message) || '');
+
+function setSyncBase(cloud) {
+  // Si no cabe (almacenamiento lleno) se sigue sin base: al mezclar no se pierde nada, solo podría reaparecer algo borrado en otro equipo
+  try { putLocal(SYNC_BASE_KEY, JSON.stringify(cloud)); } catch (e) { localStorage.removeItem(SYNC_BASE_KEY); }
+}
+function markSynced(cloud) {
+  setSyncBase(cloud);
+  patchSyncMeta({ uid: currentUser.id, rev: cloud._rev || null, plan: cloud.plan || null, dirty: false });
+}
+function clearLocalAccount() {
+  clearTimeout(saveTimeout); saveTimeout = null; clearTimeout(syncRetryTimer);
+  [STORAGE_KEY_GLOBAL, SYNC_META_KEY, SYNC_BASE_KEY, PROFILE_CACHE_KEY, 'finanzaspro_visual_prefs'].forEach(k => localStorage.removeItem(k));
 }
 
-// Compara el app.<hash>.js cargado con el que publica el servidor ahora mismo
-async function checkForNewVersion() {
-  try {
-    const cur = Array.from(document.scripts).map(sc => sc.getAttribute('src') || '')
-      .find(src => /\/_assets\/app\.[0-9a-f]+\.js/.test(src));
-    if (!cur) return false;                                   // desarrollo local sin hash: nada que comparar
-    const res = await fetch(window.location.pathname, { cache: 'no-store' });
-    if (!res.ok) return false;
-    const m = (await res.text()).match(/\/_assets\/app\.[0-9a-f]+\.js/);
-    if (m && !cur.includes(m[0])) { showUpdateBanner(); return true; }
-  } catch (e) { /* sin conexión: ignorar */ }
-  return false;
-}
-
-function canRefreshSilently() {
-  if (!currentUser || !supabaseClient || isLoadingFromCloud || saveTimeout || window._lastSaveFailed) return false;
-  if (document.body.classList.contains('modal-open') || document.body.classList.contains('drawer-open')) return false;
-  const ae = document.activeElement;
-  if (ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName) && ae.type !== 'button' && ae.type !== 'checkbox') return false;
-  return true;
-}
-
-// Trae los datos de la nube SIN el camino de "usuario nuevo" de loadFromCloud: si la nube no responde
-// o no devuelve datos (sesión vencida, red caída), no se toca nada de lo que hay en pantalla.
-async function refreshFromCloudSafe() {
-  const { data: { session } } = await supabaseClient.auth.getSession();
-  if (!session || !session.user || session.user.id !== currentUser.id) return;
-  const { data, error } = await supabaseClient.from('dashboard_data').select('data').eq('user_id', currentUser.id).maybeSingle();
-  if (error || !data || !data.data || typeof data.data !== 'object' || Object.keys(data.data).length === 0) return;
-  localStorage.setItem(STORAGE_KEY_GLOBAL, JSON.stringify(data.data));
+/** Pone datos nuevos en pantalla. Si estás escribiendo o hay una ventana abierta, los adopta en memoria y dibuja después. */
+let renderPending = false;
+function adoptState(data) {
+  putLocal(STORAGE_KEY_GLOBAL, JSON.stringify(data));
+  if (window.FP && window.FP.replaceState) window.FP.replaceState(JSON.parse(JSON.stringify(data)));
+  if (uiBusy()) { renderPending = true; return; }
+  renderPending = false;
   if (typeof window.loadState === 'function') window.loadState();
-  updateSyncIndicator('Sincronizado ☁️ ' + new Date().toLocaleTimeString('es-CO', { hour: '2-digit', minute: '2-digit' }));
+  if (typeof applyVisualPreferences === 'function') applyVisualPreferences();
 }
-
-async function softRefresh() {
-  await checkForNewVersion();
-  if (!canRefreshSilently()) return;
-  try { await refreshFromCloudSafe(); } catch (e) { console.warn('Refresco silencioso omitido:', e); }
+function uiBusy() {
+  if (document.body.classList.contains('modal-open') || document.body.classList.contains('drawer-open')) return true;
+  const edit = document.getElementById('edit-tx-overlay');
+  if (edit && edit.style.display && edit.style.display !== 'none') return true;
+  const ae = document.activeElement;
+  return !!(ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName) && ae.type !== 'button' && ae.type !== 'checkbox');
 }
+document.addEventListener('focusout', () => setTimeout(() => {
+  if (renderPending && !uiBusy()) { renderPending = false; window.loadState(); }
+}, 150));
 
-(function setupSoftRefresh() {
-  // Página recién abierta: ya es la versión más reciente. Solo se limpia la marca vieja (sin recargar).
-  try { localStorage.removeItem(FRESH_RELOAD_KEY); } catch (e) {}
+async function cloudHead() {   // consulta mínima: qué versión hay en la nube (el plan lo puede cambiar el servidor al confirmar un pago)
+  const { data, error } = await supabaseClient.from('dashboard_data').select('rev:data->>_rev,plan:data->>plan').eq('user_id', currentUser.id).maybeSingle();
+  if (!error) return data;
+  if (isNetworkError(error)) throw error;
+  const cloud = await cloudData();                       // si el servidor no acepta la consulta corta, se compara con los datos completos
+  return cloud ? { rev: cloud._rev || null, plan: cloud.plan || null } : null;
+}
+async function cloudData() {
+  const { data, error } = await supabaseClient.from('dashboard_data').select('data').eq('user_id', currentUser.id).maybeSingle();
+  if (error && error.code !== 'PGRST116') throw error;
+  return data && hasContent(data.data) ? data.data : null;
+}
+const cloudUnchanged = (head) => { const m = syncMeta(); return !!(head && head.rev && head.rev === m.rev && (head.plan || null) === (m.plan || null)); };
 
-  function markHidden() { try { localStorage.setItem(FRESH_RELOAD_KEY, String(Date.now())); } catch (e) {} }
-
-  document.addEventListener('visibilitychange', function () {
-    if (document.visibilityState === 'hidden') { markHidden(); return; }
+/** Sube los cambios pendientes. Devuelve true si al terminar no queda nada por subir. */
+function syncNow() {
+  clearTimeout(saveTimeout); saveTimeout = null;
+  if (!syncRunning) syncRunning = pushChanges().finally(() => { syncRunning = null; });
+  return syncRunning;
+}
+async function pushChanges() {
+  if (navigator.onLine === false) {                      // sin red no se intenta: al volver la conexión, el evento 'online' lo sube
+    if (hasPendingChanges()) updateSyncIndicator('Sin conexión · guardado en este equipo 📴');
+    return !hasPendingChanges();
+  }
+  for (let round = 0; round < 5 && hasPendingChanges() && supabaseClient; round++) {
+    const seen = localChanges;
+    const uid = currentUser.id;
+    updateSyncIndicator('Guardando...');
     try {
-      const lastHidden = parseInt(localStorage.getItem(FRESH_RELOAD_KEY), 10);
-      localStorage.removeItem(FRESH_RELOAD_KEY);
-      if (lastHidden && Date.now() - lastHidden >= SOFT_REFRESH_THRESHOLD_MS) softRefresh();
-    } catch (e) { console.warn(e); }
-  });
-  window.addEventListener('pagehide', markHidden);
-})();
+      const local = readJSON(STORAGE_KEY_GLOBAL);
+      if (!hasContent(local)) return false;
+      const head = await cloudHead();
+      let out = local, mixed = false;
+      if (head && !cloudUnchanged(head)) {
+        const cloud = await cloudData();
+        if (cloud) { out = window.FPCore.mergeStates(readJSON(SYNC_BASE_KEY), local, cloud); mixed = !window.FPCore.same({ ...out, _rev: 0 }, { ...local, _rev: 0 }); }
+      }
+      out = { ...out, _rev: newRev() };
+      const { error } = await supabaseClient.from('dashboard_data').upsert({ user_id: uid, data: out }, { onConflict: 'user_id' });
+      if (error) throw error;
+      if (!currentUser || currentUser.id !== uid) return false;
+      markSynced(out);
+      if (localChanges !== seen) {                       // hubo más cambios mientras subía: se suman a lo subido y se da otra vuelta
+        if (mixed) adoptState(window.FPCore.mergeStates(local, readJSON(STORAGE_KEY_GLOBAL), out));
+        patchSyncMeta({ dirty: true });
+      } else if (mixed) adoptState(out);
+      syncRetryDelay = 5000;
+      updateSyncIndicator('Sincronizado ☁️ ' + new Date().toLocaleTimeString('es-CO', { hour: '2-digit', minute: '2-digit' }));
+    } catch (e) {
+      const offline = isNetworkError(e);
+      if (!offline) console.error('Error guardando en la nube:', e);
+      updateSyncIndicator(offline ? 'Sin conexión · guardado en este equipo 📴' : 'No se pudo subir · reintentando ⚠️');
+      clearTimeout(syncRetryTimer);
+      if (navigator.onLine !== false) { syncRetryTimer = setTimeout(syncNow, syncRetryDelay); syncRetryDelay = Math.min(syncRetryDelay * 2, 5 * 60 * 1000); }
+      return false;
+    }
+  }
+  return !hasPendingChanges();
+}
+
+/** Trae lo que haya cambiado en otro equipo. Si hay cambios propios sin subir, sube y mezcla. */
+async function pullChanges() {
+  if (!currentUser || !supabaseClient || isLoadingFromCloud) return;
+  if (hasPendingChanges()) { await syncNow(); return; }
+  lastPull = Date.now();
+  try {
+    const seen = localChanges;
+    const head = await cloudHead();
+    if (!head || cloudUnchanged(head)) return;
+    const cloud = await cloudData();
+    if (!cloud) return;                                  // nunca se borra lo de este equipo porque la nube responda vacío
+    if (localChanges !== seen) { await syncNow(); return; }
+    markSynced(cloud);
+    adoptState(cloud);
+    updateSyncIndicator('Sincronizado ☁️ ' + new Date().toLocaleTimeString('es-CO', { hour: '2-digit', minute: '2-digit' }));
+  } catch (e) { if (!isNetworkError(e)) console.warn('No se pudo revisar la nube:', e); }
+}
+
+// Guarda en la nube 1,2 s después del último cambio (los datos ya quedaron en este equipo)
+function saveToCloud() {
+  if (!currentUser || !supabaseClient) return;
+  if (saveTimeout) clearTimeout(saveTimeout);
+  updateSyncIndicator(navigator.onLine === false ? 'Sin conexión · guardado en este equipo 📴' : 'Guardando...');
+  saveTimeout = setTimeout(syncNow, 1200);
+}
+
+// Todo guardado de los datos pasa por aquí. Se engancha en Storage.prototype porque asignar localStorage.setItem no está garantizado en todos los
+// navegadores (según el estándar, eso guarda un texto llamado "setItem" y los cambios nunca llegarían a la nube).
+Storage.prototype.setItem = function (key, value) {
+  nativeSetItem.call(this, key, value);
+  if (this !== window.localStorage || key !== STORAGE_KEY_GLOBAL) return;
+  // Varios módulos escriben directo en el almacenamiento: si el estado en memoria no se entera, el siguiente guardado normal deshace el cambio
+  if (!window._fpSavingState && window.FP && window.FP.replaceState) { try { window.FP.replaceState(JSON.parse(value)); } catch (e) {} }
+  if (!currentUser) return;
+  localChanges++;
+  patchSyncMeta({ uid: currentUser.id, dirty: true });
+  saveToCloud();
+};
+
+window.addEventListener('online', () => { syncRetryDelay = 5000; pullChanges(); });
+window.addEventListener('offline', () => updateSyncIndicator('Sin conexión · tus cambios se guardan en este equipo 📴'));
+window.addEventListener('pagehide', () => { if (hasPendingChanges()) syncNow(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') { if (hasPendingChanges()) syncNow(); return; }
+  if (Date.now() - lastPull > 20000) pullChanges();      // al volver a la app: ¿registré algo en el otro equipo?
+});
+// Dos ventanas en el mismo equipo (la app instalada y una pestaña): la que no se está usando adopta lo que guardó la otra
+window.addEventListener('storage', (e) => {
+  if (e.key === STORAGE_KEY_GLOBAL && e.newValue && currentUser && syncMeta().uid === currentUser.id) {
+    try {
+      window.FP.replaceState(JSON.parse(e.newValue));
+      if (uiBusy()) renderPending = true; else window.loadState();
+    } catch (err) {}
+  }
+  if (e.key === AUTH_TOKEN_KEY && !e.newValue && currentUser) window.location.reload();   // se cerró la sesión en la otra ventana
+});
 
 // Inicializar Supabase
 function initSupabase() {
@@ -125,44 +222,89 @@ function initSupabase() {
   }
 }
 
+/** Usuario de la sesión guardada en este equipo (sin preguntarle al servidor). */
+function storedUser() {
+  const t = readJSON(AUTH_TOKEN_KEY);
+  return (t && t.refresh_token && t.user && t.user.id) ? t.user : null;
+}
+
+/** Abre de inmediato con los datos de este equipo; la nube se revisa después, sin hacer esperar. Así también abre sin conexión. */
+function openFromDevice(user) {
+  if (syncMeta().uid !== user.id || !hasContent(readJSON(STORAGE_KEY_GLOBAL))) return false;
+  currentUser = user;
+  const cached = readJSON(PROFILE_CACHE_KEY);
+  if (cached && cached.uid === user.id) { userProfile = cached.data; try { renderProfile(); } catch (e) {} }
+  if (typeof applyVisualPreferences === 'function') applyVisualPreferences();
+  hideLoadingScreen();
+  hideAuthScreen();
+  if (typeof updateAllAvatars === 'function') updateAllAvatars();
+  updateSyncIndicator(navigator.onLine === false ? 'Sin conexión · tus cambios se guardan en este equipo 📴' : 'Actualizando...');
+  document.dispatchEvent(new CustomEvent('fp:ready'));
+  return true;
+}
+
+function showLoadError() {
+  if (document.getElementById('load-error')) return;
+  const el = document.createElement('div');
+  el.id = 'load-error';
+  el.className = 'load-error';
+  el.innerHTML = '<div class="load-error-card" role="alert"><h2>No pudimos traer tus datos</h2>' +
+    '<p>Es la primera vez que abres tu cuenta en este equipo y hace falta conexión para descargarla. Revisa tu internet e inténtalo de nuevo.</p>' +
+    '<button type="button">Reintentar</button></div>';
+  el.querySelector('button').addEventListener('click', () => window.location.reload());
+  document.body.appendChild(el);
+}
+
 // Verificar si hay sesión activa al cargar
 async function checkAuth() {
+  const user = storedUser();
+  const opened = user ? openFromDevice(user) : false;
+
   // TIMEOUT DE SEGURIDAD: si pasan 10s sin terminar, forzar que se oculte el loading
-  const safetyTimeout = setTimeout(() => {
+  const safetyTimeout = opened ? null : setTimeout(() => {
     console.warn('Loading screen timeout - forzando cierre');
     hideLoadingScreen();
-    showAuthScreen();
+    if (storedUser()) showLoadError(); else showAuthScreen();
   }, 10000);
 
   if (!initSupabase()) {
     clearTimeout(safetyTimeout);
+    if (opened) return;
     hideLoadingScreen();
     showAuthScreen();
     return;
   }
 
   try {
-    const { data: { session }, error } = await supabaseClient.auth.getSession();
-    if (error) throw error;
+    const { data: { session } } = await supabaseClient.auth.getSession();
 
     if (session && session.user) {
       currentUser = session.user;
-      await loadFromCloud();
+      const ok = await loadFromCloud();
       clearTimeout(safetyTimeout);
       hideLoadingScreen();
       hideAuthScreen();
-      // Mostrar botón migrar si hay datos locales
+      if (ok === false) { if (!opened) showLoadError(); return; }
       checkLocalData();
+      if (!opened) document.dispatchEvent(new CustomEvent('fp:ready'));
       // v35: tour de bienvenida si es usuario nuevo
       if (typeof maybeShowWelcomeTour === 'function') maybeShowWelcomeTour();
+    } else if (storedUser()) {
+      // La sesión sigue guardada pero no se pudo renovar: no hay conexión. Se sigue con los datos de este equipo.
+      clearTimeout(safetyTimeout);
+      hideLoadingScreen();
+      if (!opened) showLoadError();
+      else updateSyncIndicator('Sin conexión · tus cambios se guardan en este equipo 📴');
     } else {
       clearTimeout(safetyTimeout);
+      currentUser = null;
       hideLoadingScreen();
       showAuthScreen();
     }
   } catch (e) {
     console.error('Error checking auth:', e);
     clearTimeout(safetyTimeout);
+    if (opened) return;
     hideLoadingScreen();
     showAuthScreen();
   }
@@ -285,8 +427,10 @@ async function handleAuth() {
           ls.style.opacity = '1';
           ls.style.pointerEvents = 'auto';
         }
-        await loadFromCloud();
+        const ok = await loadFromCloud();
         hideLoadingScreen();
+        if (ok === false) { showLoadError(); return; }
+        document.dispatchEvent(new CustomEvent('fp:ready'));
         checkLocalData();
         if (typeof maybeShowWelcomeTour === 'function') maybeShowWelcomeTour();
       }, 800);
@@ -299,8 +443,10 @@ async function handleAuth() {
         ls.style.opacity = '1';
         ls.style.pointerEvents = 'auto';
       }
-      await loadFromCloud();
+      const ok = await loadFromCloud();
       hideLoadingScreen();
+      if (ok === false) { showLoadError(); return; }
+      document.dispatchEvent(new CustomEvent('fp:ready'));
       checkLocalData();
       if (typeof maybeShowWelcomeTour === 'function') maybeShowWelcomeTour();
     }
@@ -376,84 +522,99 @@ async function handleLogout() {
   });
   if (!confirmed) return;
   try {
-    await supabaseClient.auth.signOut();
+    if (hasPendingChanges()) {
+      toastInfo('Un momento', 'Subiendo tus últimos cambios...');
+      const uploaded = await Promise.race([syncNow(), new Promise(r => setTimeout(() => r(false), 8000))]);
+      if (!uploaded) {
+        const leave = await showConfirm({
+          title: 'Hay cambios sin subir',
+          message: 'No hay conexión y tus últimos registros solo están en este equipo. Si cierras sesión ahora, se pierden.',
+          confirmText: 'Cerrar y perderlos', cancelText: 'Quedarme', type: 'danger', icon: '📴'
+        });
+        if (!leave) return;
+      }
+    }
+    try { await supabaseClient.auth.signOut(); } catch (e) { console.warn('Cierre de sesión sin conexión:', e); }
+    localStorage.removeItem(AUTH_TOKEN_KEY);             // sin conexión supabase-js no la borra
     currentUser = null;
-    // v112: antes hacía location.reload(), que recargaba /app y mostraba
-    // la pantalla de login vieja de la app. Ahora se manda a la landing,
-    // que tiene el nuevo modal de inicio de sesión.
-    window.location.href = '/';
+    clearLocalAccount();                                 // en un equipo compartido no quedan tus datos
+    // En el navegador se vuelve a la página de inicio; en la app instalada, a su propia pantalla de acceso
+    window.location.href = (window.FPApp && window.FPApp.isInstalled()) ? '/app/' : '/';
   } catch (e) {
     console.error('Logout error:', e);
     toastError('Error al cerrar sesión', 'Intenta de nuevo');
   }
 }
 
+// Devuelve false si no se pudo cargar y en este equipo no hay datos de esta cuenta.
 async function loadFromCloud() {
-  if (!currentUser || !supabaseClient) return;
+  if (!currentUser || !supabaseClient) return false;
+  const uid = currentUser.id;
+  const before = localStorage.getItem(STORAGE_KEY_GLOBAL);
+  const shown = !document.getElementById('loading-screen');
   isLoadingFromCloud = true;
+  lastPull = Date.now();
+  let usable = true;
   try {
-    const { data, error } = await supabaseClient
-      .from('dashboard_data')
-      .select('data')
-      .eq('user_id', currentUser.id)
-      .maybeSingle();
+    const cloud = await cloudData();
+    const mine = syncMeta().uid === uid;
+    const local = readJSON(STORAGE_KEY_GLOBAL);
 
-    if (error && error.code !== 'PGRST116') throw error;
-
-    // CONDICIÓN MEJORADA: solo verificamos que haya datos en la nube (cualquier dato)
-    // No exigimos que tenga pockets específicamente, porque eso causaba que se borraran datos
-    if (data && data.data && typeof data.data === 'object' && Object.keys(data.data).length > 0) {
-      // Hay datos en la nube → cargarlos
-      localStorage.setItem(STORAGE_KEY_GLOBAL, JSON.stringify(data.data));
+    if (cloud) {
       window._cloudHadData = true;
-      console.log('✅ Datos cargados desde la nube. Bolsillos:', (data.data.pockets || []).length, 'Tarjetas:', (data.data.debts || []).length);
-      updateSyncIndicator('Sincronizado ☁️');
-    } else {
-      // No hay datos en la nube → cuenta nueva. v116 (privacidad): se eliminó la carga automática de datos personales del
-      // dueño que estaba escrita dentro de este archivo público (saldos, deudas, movimientos y correo).
-      {
-        // Usuario nuevo: arrancar con plantilla vacía
-        console.log('🆕 Usuario nuevo - cargando plantilla vacía');
-
-        // FIX: antes, si por cualquier razón EMPTY_STATE no aplicaba bien, se dejaba
-        // lo que ya hubiera en localStorage sin tocar — y como esa clave es COMPARTIDA
-        // por cualquier cuenta que se use en ese mismo navegador, una cuenta nueva podía
-        // heredar el plan Pro (u otros datos) de una sesión anterior en el mismo navegador.
-        // Ahora, para un usuario confirmado como nuevo (la nube no tenía datos suyos),
-        // SIEMPRE se limpia localStorage primero, sin excepción.
-        try { localStorage.removeItem(STORAGE_KEY_GLOBAL); } catch(e) {}
-
-        const baseState = (typeof EMPTY_STATE !== 'undefined') ? EMPTY_STATE : {};
-        // FIX: forzar plan 'free' explícitamente aquí también (no solo confiar en
-        // EMPTY_STATE) — una cuenta nueva NUNCA debe arrancar en Pro.
-        const newUserState = { ...baseState, plan: 'free', isNewUser: true };
-        localStorage.setItem(STORAGE_KEY_GLOBAL, JSON.stringify(newUserState));
-        await supabaseClient.from('dashboard_data').upsert({
-          user_id: currentUser.id,
-          data: newUserState
-        }, { onConflict: 'user_id' });
-
-        updateSyncIndicator('Cuenta nueva ☁️');
-        // Mostrar tutorial moderno después de un momento
-        setTimeout(() => {
-          if (typeof showWelcomeTutorial === 'function') {
-            showWelcomeTutorial();
-          }
-        }, 1500);
+      if (mine && syncMeta().dirty && hasContent(local)) {
+        // Quedaron cambios sin subir (se cerró la app o no había conexión): se mezclan con la nube y se suben. Antes se perdían.
+        const merged = window.FPCore.mergeStates(readJSON(SYNC_BASE_KEY), local, cloud);
+        setSyncBase(cloud);
+        patchSyncMeta({ uid, rev: cloud._rev || null, plan: cloud.plan || null, dirty: true });
+        putLocal(STORAGE_KEY_GLOBAL, JSON.stringify(merged));
+        setTimeout(syncNow, 0);
+      } else {
+        putLocal(STORAGE_KEY_GLOBAL, JSON.stringify(cloud));
+        markSynced(cloud);
+        updateSyncIndicator('Sincronizado ☁️');
       }
+    } else if (mine && hasContent(local) && (Object.values(local.transactions || {}).some(l => l && l.length) || (local.pockets || []).some(p => p.amount) || (local.debts || []).length)) {
+      // La nube responde vacío, pero este equipo sí tiene datos de ESTA cuenta: se vuelven a subir en vez de borrarlos
+      localStorage.removeItem(SYNC_BASE_KEY);
+      patchSyncMeta({ uid, rev: null, plan: null, dirty: true });
+      setTimeout(syncNow, 0);
+    } else {
+      // Cuenta nueva. SIEMPRE se parte de la plantilla vacía y en plan gratis: el almacenamiento es compartido por cualquier cuenta que se
+      // use en este navegador, y una cuenta nueva no puede heredar los datos (ni el plan) de la anterior.
+      localStorage.removeItem(STORAGE_KEY_GLOBAL);
+      const template = window.FP && window.FP.emptyState ? window.FP.emptyState() : {};
+      const newUserState = { ...template, plan: 'free', isNewUser: true, _rev: newRev() };
+      const { error } = await supabaseClient.from('dashboard_data').upsert({ user_id: uid, data: newUserState }, { onConflict: 'user_id' });
+      if (error) throw error;
+      putLocal(STORAGE_KEY_GLOBAL, JSON.stringify(newUserState));
+      markSynced(newUserState);
+      updateSyncIndicator('Cuenta nueva ☁️');
+      // Mostrar tutorial moderno después de un momento
+      setTimeout(() => { if (typeof showWelcomeTutorial === 'function') showWelcomeTutorial(); }, 1500);
     }
   } catch (e) {
-    console.error('Error loading from cloud:', e);
-    updateSyncIndicator('Error al sincronizar ⚠️');
+    if (!isNetworkError(e)) console.error('Error loading from cloud:', e);
+    const owner = syncMeta().uid;
+    // Solo se puede seguir con los datos locales si son de esta cuenta (o de una versión anterior de la app, que no guardaba de quién eran)
+    usable = owner ? owner === uid : hasContent(readJSON(STORAGE_KEY_GLOBAL));
+    updateSyncIndicator(isNetworkError(e) ? 'Sin conexión · tus cambios se guardan en este equipo 📴' : 'Error al sincronizar ⚠️');
   }
   isLoadingFromCloud = false;
-  
+  if (!usable) return false;
+  // Abierta con los datos de este equipo y la nube no trajo nada distinto: no hay nada que volver a dibujar
+  if (shown && localStorage.getItem(STORAGE_KEY_GLOBAL) === before) return true;
+  if (shown && uiBusy()) {
+    if (window.FP && window.FP.replaceState) window.FP.replaceState(readJSON(STORAGE_KEY_GLOBAL));
+    renderPending = true;
+    return true;
+  }
+
   // Forzar refresh del estado en pantalla
   console.log('🔄 Refrescando interfaz...');
   if (typeof window.loadState === 'function') {
     try {
       window.loadState();
-      console.log('✅ Interfaz actualizada');
       
       // Aplicar preferencias visuales sincronizadas
       if (typeof applyVisualPreferences === 'function') {
@@ -473,6 +634,7 @@ async function loadFromCloud() {
         setTimeout(() => location.reload(), 500);
       }
     }
+    return true;
   } else {
     console.warn('⚠️ window.loadState no disponible');
     hideLoadingScreen();
@@ -482,35 +644,7 @@ async function loadFromCloud() {
       setTimeout(() => location.reload(), 500);
     }
   }
-}
-
-async function saveToCloud(data) {
-  if (!currentUser || !supabaseClient || isLoadingFromCloud) return;
-
-  // Debounce: esperar 1.5 segundos antes de guardar
-  if (saveTimeout) clearTimeout(saveTimeout);
-  updateSyncIndicator('Guardando...');
-
-  saveTimeout = setTimeout(async () => {
-    try {
-      const { error } = await supabaseClient
-        .from('dashboard_data')
-        .upsert({
-          user_id: currentUser.id,
-          data: data
-        }, { onConflict: 'user_id' });
-
-      if (error) throw error;
-      window._lastSaveFailed = false;
-      updateSyncIndicator('Sincronizado ☁️ ' + new Date().toLocaleTimeString('es-CO', {hour: '2-digit', minute: '2-digit'}));
-    } catch (e) {
-      console.error('Error saving to cloud:', e);
-      window._lastSaveFailed = true;   // mientras no se pueda guardar, no se pisan los datos locales con los de la nube
-      updateSyncIndicator('Error al guardar ⚠️');
-    } finally {
-      saveTimeout = null;
-    }
-  }, 1500);
+  return true;
 }
 
 function updateSyncIndicator(text) {
@@ -553,42 +687,19 @@ async function migrateLocalData() {
   if (!confirmedUpload) return;
 
   try {
-    const data = JSON.parse(local);
-    const { error } = await supabaseClient
-      .from('dashboard_data')
-      .upsert({
-        user_id: currentUser.id,
-        data: data
-      }, { onConflict: 'user_id' });
-
-    if (error) throw error;
+    patchSyncMeta({ uid: currentUser.id, dirty: true });
+    if (!(await syncNow())) throw new Error('no se pudo conectar con la nube');
     toastSuccess('Datos sincronizados', 'Tus datos están guardados en la nube');
     document.getElementById('migrate-btn').style.display = 'none';
-    updateSyncIndicator('Sincronizado ☁️');
   } catch (e) {
     console.error('Error migrando:', e);
     alert('Error al migrar: ' + e.message);
   }
 }
 
-// Hook al localStorage para sincronizar automáticamente
-const originalSetItem = localStorage.setItem.bind(localStorage);
-localStorage.setItem = function(key, value) {
-  originalSetItem(key, value);
-  if (key === STORAGE_KEY_GLOBAL && currentUser && !isLoadingFromCloud) {
-    try {
-      const data = JSON.parse(value);
-      saveToCloud(data);
-    } catch(e) {
-      console.error('Error parsing for sync:', e);
-    }
-  }
-};
-
 // Iniciar al cargar la página
 window.addEventListener('load', () => {
-  // Pequeño delay para que el DOM esté listo
-  setTimeout(checkAuth, 100);
+  checkAuth();
 
   // FAILSAFE: si por alguna razón el loading screen sigue visible después de 12s, ocultarlo
   setTimeout(() => {
@@ -972,6 +1083,7 @@ async function loadUserProfile() {
         .single();
       userProfile = newProfile;
     }
+    if (userProfile) putLocal(PROFILE_CACHE_KEY, JSON.stringify({ uid: currentUser.id, data: userProfile }));
     renderProfile();
   } catch (e) {
     console.error('Error cargando perfil:', e);
@@ -1041,7 +1153,8 @@ function renderProfileStats() {
     if (stateRaw) {
       const s = JSON.parse(stateRaw);
       if (s.pockets) {
-        stats.patrimonio = s.pockets.reduce((sum, p) => sum + (p.amount || 0), 0);
+        // v120 FIX: el mismo patrimonio neto del Resumen (antes solo sumaba bolsillos, sin restar tarjetas ni deudas)
+        stats.patrimonio = window.FPCore.netWorth(s);
         stats.bolsillos = s.pockets.length;
       }
       if (s.transactions) {
@@ -1057,20 +1170,9 @@ function renderProfileStats() {
       const emergencyPocket = (s.pockets || []).find(p => /emergencia/i.test(p.name));
       if (emergencyPocket) {
         stats.emergencyAmount = emergencyPocket.amount || 0;
-        const today = new Date();
-        const currentMonthKey = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}`;
-        const monthTx = (s.transactions && s.transactions[currentMonthKey]) || [];
-        const realExpenseTx = monthTx.filter(t => {
-          if (t.payCardId) return false;
-          if (t.category === 'pago_tarjeta') return false;
-          if (s.customCategories) {
-            const cat = s.customCategories.find(c => c.id === t.category);
-            if (cat && cat.isPagoTarjeta) return false;
-          }
-          return true;
-        });
-        const monthExpenses = realExpenseTx.reduce((sum, t) => sum + (t.amount || 0), 0);
-        if (monthExpenses > 0) stats.emergencyMonths = stats.emergencyAmount / monthExpenses;
+        // Sobre tu gasto TÍPICO, igual que en Resumen (a principios de mes, el gasto parcial inflaba los meses cubiertos)
+        const typical = window.FPCore.expenseBaseline(s, window.FPCore.monthKey(new Date()));
+        if (typical > 0) stats.emergencyMonths = stats.emergencyAmount / typical;
       }
     }
   } catch(e) {}
@@ -1079,7 +1181,7 @@ function renderProfileStats() {
 
   container.innerHTML = `
     <div style="padding: 12px; background: var(--bg-secondary); border: 1px solid var(--border-strong); border-radius: 10px; box-shadow: 0 1px 3px rgba(0,0,0,0.06);">
-      <div style="font-size: 11px; color: var(--text-secondary);">🏦 Patrimonio total</div>
+      <div style="font-size: 11px; color: var(--text-secondary);">🏦 Patrimonio neto</div>
       <div style="font-size: 18px; font-weight: 600; color: var(--success-text);">${fmt(stats.patrimonio)}</div>
     </div>
     <div style="padding: 12px; background: var(--bg-secondary); border: 1px solid var(--border-strong); border-radius: 10px; box-shadow: 0 1px 3px rgba(0,0,0,0.06);">
@@ -1120,6 +1222,7 @@ async function saveProfile() {
 
     if (error) throw error;
     Object.assign(userProfile, profileData);
+    putLocal(PROFILE_CACHE_KEY, JSON.stringify({ uid: currentUser.id, data: userProfile }));
     renderProfile();
     toastSuccess('Perfil actualizado', 'Tus cambios se guardaron correctamente');
   } catch (e) {
@@ -1584,7 +1687,7 @@ async function deleteAccountPrompt() {
 
     // 3) Limpiar almacenamiento local del navegador
     try {
-      localStorage.removeItem(STORAGE_KEY_GLOBAL);
+      clearLocalAccount();
       localStorage.removeItem(NOTIFICATIONS_KEY);
     } catch (e) {}
 
@@ -1627,11 +1730,9 @@ document.addEventListener('DOMContentLoaded', () => {
 // Cargar perfil y documentos cuando se autentique
 const originalLoadFromCloud = loadFromCloud;
 loadFromCloud = async function() {
-  await originalLoadFromCloud.apply(this, arguments);
-  if (currentUser) {
-    await loadUserProfile();
-    await loadUserDocuments();
-  }
+  const ok = await originalLoadFromCloud.apply(this, arguments);
+  if (currentUser && ok !== false) Promise.all([loadUserProfile(), loadUserDocuments()]);   // en paralelo y sin hacer esperar a la app
+  return ok;
 };
 
 // Exponer al scope global
@@ -3119,56 +3220,8 @@ window.navigateAndHighlight = function(tabName, elementId) {
 // INTEGRACIÓN: actualizar checklist cuando cambian datos
 // ============================================================
 
-// Hook al saveState original para refrescar el checklist
-(function() {
-  let lastUpdate = 0;
-  const originalSaveState = window.saveState;
-  // Esperar a que saveState esté disponible
-  const checkInterval = setInterval(() => {
-    if (typeof window.saveState === 'function') {
-      clearInterval(checkInterval);
-      // No reemplazar saveState directamente, solo escuchar cambios
-      // a través de un MutationObserver o setInterval
-      setInterval(() => {
-        const now = Date.now();
-        if (now - lastUpdate > 1000) {
-          lastUpdate = now;
-          updateOnboardingChecklist();
-        }
-      }, 2000);
-    }
-  }, 200);
-})();
-
-
-
-
-// Mostrar tutorial automáticamente 1.5 segundos después del login
-document.addEventListener('DOMContentLoaded', () => {
-  // Verificar periódicamente si el usuario ya hizo login y es nuevo
-  const checkInterval = setInterval(() => {
-    if (window.currentUser) {
-      clearInterval(checkInterval);
-      // Esperar a que las funciones estén listas y luego mostrar el tutorial
-      const tryShow = () => {
-        if (typeof window.showWelcomeTutorial === 'function') {
-          console.log('🎓 Disparando tutorial automático para nuevo usuario...');
-          window.showWelcomeTutorial();
-        } else if (typeof showWelcomeTutorial === 'function') {
-          console.log('🎓 Disparando tutorial automático (fallback)...');
-          showWelcomeTutorial();
-        } else {
-          console.warn('⚠️ Tutorial no disponible aún, reintentando...');
-          setTimeout(tryShow, 500);
-        }
-      };
-      setTimeout(tryShow, 1500);
-    }
-  }, 500);
-
-  // Después de 30 segundos, dejar de revisar
-  setTimeout(() => clearInterval(checkInterval), 30000);
-});
+// El checklist se actualiza en cada renderResumen(). Aquí había dos temporizadores que esperaban variables que nunca existieron en `window`:
+// uno revisaba cada 200 ms durante toda la vida de la página (batería y procesador en el celular).
 
 // ============================================================
 // SEMANA 1 - MEJORAS: TEMA, NOTIFICACIONES, CATEGORIZACIÓN, BÚSQUEDA
@@ -3275,13 +3328,7 @@ function checkSmartNotifications() {
   // 1. Alertas de cortes de tarjetas
   state.debts.forEach(d => {
     if (!d.cutoffDay) return;
-    let nextCutoff;
-    if (today.getDate() <= d.cutoffDay) {
-      nextCutoff = clampedDate(today.getFullYear(), today.getMonth(), d.cutoffDay);
-    } else {
-      nextCutoff = clampedDate(today.getFullYear(), today.getMonth() + 1, d.cutoffDay);
-    }
-    const daysLeft = Math.ceil((nextCutoff - today) / (1000 * 60 * 60 * 24));
+    const { daysLeft } = window.FPCore.nextCutoff(d.cutoffDay, today);
 
     // FIX: antes esto recalculaba utilización y pago sugerido de forma independiente
     // usando el saldo TOTAL (d.balance), sin descontar cuotas bloqueadas — la misma copia
@@ -3312,7 +3359,7 @@ function checkSmartNotifications() {
         notifications.push({
           id, type: 'danger', icon: '🚨',
           title: `${escapeHtml(d.name)}: ¡HOY es el corte!`,
-          msg: `Saldo: $${Math.round(d.balance).toLocaleString('es-CO')}. ${needsPay ? `Paga $${Math.round(payAmount).toLocaleString('es-CO')} para mantener score` : 'Utilización ya está óptima.'}`
+          msg: `Saldo: $${Math.round(d.balance).toLocaleString('es-CO')}. ${needsPay ? `Paga $${Math.round(payAmount).toLocaleString('es-CO')} para mantener score` : (status && status.lockedAboveTarget) ? 'Tu saldo son cuotas futuras: nada que adelantar.' : 'Utilización ya está óptima.'}`
         });
       }
     }
@@ -3336,9 +3383,10 @@ function checkSmartNotifications() {
   }
 
   // 3. Notificación de inactividad (no registras gastos hace mucho)
-  const lastTx = monthTx.length > 0 ? new Date(monthTx[monthTx.length - 1].date) : null;
-  if (lastTx) {
-    const daysSinceLast = Math.floor((today - lastTx) / (1000 * 60 * 60 * 24));
+  // v120 FIX: se usa la fecha más reciente (no el último que se guardó) y en hora local (antes contaba un día de más)
+  const lastDate = monthTx.map(t => t.date || '').filter(d => d && d <= todayKey).sort().pop();
+  if (lastDate) {
+    const daysSinceLast = Math.round((new Date(todayKey + 'T12:00:00') - new Date(lastDate + 'T12:00:00')) / 86400000);
     if (daysSinceLast >= 5) {
       const id = 'inactive_' + todayKey;
       if (!shownToday.ids.includes(id)) {
@@ -3711,9 +3759,16 @@ function setupBankImport() {
         return;
       }
 
+      // v120: lo que ya está registrado (misma fecha, descripción y monto) llega desmarcado, para no duplicarlo al importar el mismo extracto dos veces
+      const live = window.FP.getState();
+      const key = (d, desc, amount) => `${d}|${String(desc || '').trim().toLowerCase()}|${Math.round(amount)}`;
+      const known = new Set([...Object.values(live.transactions || {}).flat(), ...Object.values(live.extraIncomes || {}).flat()].map(t => key(t.date, t.desc, t.amount)));
+      let repeated = 0;
+      movements.forEach(m => { if (known.has(key(m.date, m.desc, m.amount))) { m.include = false; m.repeated = true; repeated++; } });
+
       pendingImport = movements;
       showImportPreview(movements);
-      status.innerHTML = `✅ Encontrados ${movements.length} movimientos. Revisa abajo.`;
+      status.innerHTML = `✅ Encontrados ${movements.length} movimientos. Revisa abajo.${repeated ? ` ${repeated} ya estaban registrados y quedaron desmarcados.` : ''}`;
       status.style.color = 'var(--success-text)';
     } catch (err) {
       console.error(err);
@@ -4119,28 +4174,8 @@ function parseMovementsByBank(rows, bank) {
 }
 
 function parseAmount(value) {
-  if (value === null || value === undefined || value === '') return null;
-  let s = String(value).replace(/\s/g, '').replace(/\$/g, '').replace(/cop/gi, '');
-  // Detectar formato: "1.234,56" (es-CO) vs "1,234.56" (en-US)
-  if (s.includes(',') && s.includes('.')) {
-    if (s.lastIndexOf(',') > s.lastIndexOf('.')) {
-      // Formato es-CO: . es miles, , es decimal
-      s = s.replace(/\./g, '').replace(',', '.');
-    } else {
-      // Formato en-US: , es miles, . es decimal
-      s = s.replace(/,/g, '');
-    }
-  } else if (s.includes(',')) {
-    // Solo coma: probablemente decimal en es-CO
-    const parts = s.split(',');
-    if (parts[1] && parts[1].length <= 2) {
-      s = s.replace(',', '.');
-    } else {
-      s = s.replace(/,/g, '');
-    }
-  }
-  const n = parseFloat(s);
-  return isNaN(n) ? null : n;
+  // v120 FIX: "45.000" se leía como 45 pesos y "1.234.567" como 1,23. La lectura de montos vive en src/core/finance.ts, con pruebas.
+  return window.FPCore.parseMoney(value);
 }
 
 function parseDate(raw) {
@@ -4199,7 +4234,7 @@ function showImportPreview(movements) {
     html += `<tr style="border-bottom: 0.5px solid var(--border);">`;
     html += `<td style="padding: 6px; text-align: center;"><input type="checkbox" id="imp-chk-${i}" ${m.include ? 'checked' : ''} onchange="togglePendingItem(${i}, this.checked)" /></td>`;
     html += `<td style="padding: 6px;">${m.date}</td>`;
-    html += `<td style="padding: 6px; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${m.desc}</td>`;
+    html += `<td style="padding: 6px; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${escapeHTML(m.desc)}">${m.repeated ? '🔁 ' : ''}${escapeHTML(m.desc)}</td>`;
     html += `<td style="padding: 6px; text-align: right; color: ${color};">${sign}${fmtMoney(m.amount)}</td>`;
     html += `<td style="padding: 6px;"><select id="imp-cat-${i}" style="font-size: 11px; padding: 4px;" onchange="updatePendingCategory(${i}, this.value)">`;
     html += getCategoryOptions(m.suggestedCategory);
@@ -4269,40 +4304,32 @@ window.confirmImport = async function() {
   if (!confirmed) return;
 
   try {
-    const stateRaw = localStorage.getItem('finance-dashboard-cristian-v20');
-    const state = JSON.parse(stateRaw);
+    const state = window.FP.getState();
     if (!state.transactions) state.transactions = {};
+    if (!state.extraIncomes) state.extraIncomes = {};
 
-    let imported = 0;
-    toImport.forEach(m => {
+    let expenses = 0, incomes = 0;
+    toImport.forEach((m, i) => {
       const monthKey = m.date.substring(0, 7);
-      if (!state.transactions[monthKey]) state.transactions[monthKey] = [];
-      state.transactions[monthKey].push({
-        id: Date.now() + Math.floor(Math.random() * 10000) + imported,
-        date: m.date,
-        desc: m.desc,
-        amount: m.amount,
-        category: m.suggestedCategory,
-        paymentMethod: 'debito',
-        cardId: null,
-        pocketId: null,
-        cashback: 0,
-        createdAt: Date.now() + imported
-      });
-      imported++;
+      const base = { id: Date.now() * 1000 + i, date: m.date, desc: m.desc, amount: m.amount, pocketId: null, createdAt: Date.now() + i };
+      if (m.isExpense) {
+        (state.transactions[monthKey] = state.transactions[monthKey] || []).push({ ...base, category: m.suggestedCategory, paymentMethod: 'debito', cardId: null, cashback: 0 });
+        expenses++;
+      } else {
+        // v120 FIX: una consignación o abono es un ingreso. Antes, si lo marcabas, entraba como GASTO.
+        (state.extraIncomes[monthKey] = state.extraIncomes[monthKey] || []).push({ ...base, source: 'otro' });
+        incomes++;
+      }
     });
 
-    localStorage.setItem('finance-dashboard-cristian-v20', JSON.stringify(state));
-    alert(`✅ ${imported} movimientos importados correctamente.\n\nRefresca la pestaña Presupuesto para verlos.`);
-
-    pendingImport = [];
-    document.getElementById('import-preview-card').style.display = 'none';
-    document.getElementById('import-status').innerHTML = '';
-
-    // Forzar re-render
-    setTimeout(() => location.reload(), 500);
+    // v120 FIX: se guarda y se redibuja sin recargar la página (la recarga a los 0,5 s podía ganarle al guardado en la nube y perder lo importado)
+    localStorage.setItem(STORAGE_KEY_GLOBAL, JSON.stringify(state));
+    window.loadState();
+    window.cancelImport();
+    toastSuccess('Extracto importado', [expenses && `${expenses} gasto${expenses === 1 ? '' : 's'}`, incomes && `${incomes} ingreso${incomes === 1 ? '' : 's'}`].filter(Boolean).join(' y '));
   } catch (e) {
-    alert('Error al importar: ' + e.message);
+    console.error(e);
+    toastError('No se pudo importar', e.message);
   }
 };
 
@@ -4983,11 +5010,7 @@ document.addEventListener('click', (e) => {
       populateMonthSelector();
 
       // v103: Herramientas (Importar movimientos + Reportes PDF) es una función Pro
-      const toolsWrapper = document.getElementById('analisis-tools-wrapper');
-      if (toolsWrapper && typeof hasPlanAccess === 'function' && !hasPlanAccess('pro') && !toolsWrapper.dataset.locked) {
-        toolsWrapper.innerHTML = renderUpgradePrompt('Herramientas de Análisis', 'pro', 'Importa movimientos desde tu banco y genera reportes PDF mensuales o anuales.');
-        toolsWrapper.dataset.locked = 'true';
-      }
+      if (window.setSectionLocked) window.setSectionLocked('analisis-tools-wrapper', 'Herramientas de Análisis', 'Importa movimientos desde tu banco y genera reportes PDF mensuales o anuales.');
     }, 100);
   }
 });
@@ -5004,7 +5027,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
 function populateMonthSelector() {
   const select = document.getElementById('pdf-month-select');
-  if (!select || select.options.length > 0) return;
+  if (!select) return;
+  const chosen = select.value;   // v120: se vuelve a llenar siempre (antes solo una vez, y los meses nuevos no aparecían hasta recargar)
 
   const state = getStateForNotifications();
   const months = new Set();
@@ -5032,6 +5056,7 @@ function populateMonthSelector() {
     const labelCap = label.charAt(0).toUpperCase() + label.slice(1);
     return `<option value="${m}" ${m === currentMonth ? 'selected' : ''}>${labelCap}</option>`;
   }).join('');
+  if (chosen && months.has(chosen)) select.value = chosen;
 }
 
 window.generateMonthlyPDF = async function() {
@@ -5165,12 +5190,7 @@ async function buildMonthlyPDF(state, monthKey) {
   // FIX: usar el ingreso REAL de ESE mes específico (snapshot histórico), no las plantillas
   // recurrentes actuales. Si generas el reporte de un mes pasado con un salario distinto al de
   // hoy, antes este cálculo mostraba tu ingreso ACTUAL en vez del que realmente tuviste ese mes.
-  let recurrentIncome = 0;
-  if (state.monthlyIncomes && state.monthlyIncomes[monthKey]) {
-    recurrentIncome = state.monthlyIncomes[monthKey].reduce((s, i) => s + (parseFloat(i.amount) || 0), 0);
-  } else {
-    recurrentIncome = (state.incomes || []).reduce((s, i) => s + (i.amount || 0), 0);
-  }
+  const recurrentIncome = window.FPCore.monthRecurringIncome(state, monthKey);   // v120: la misma función del tablero
   const totalExtras = extraIncomes.reduce((s, i) => s + (i.amount || 0), 0);
   // FIX: incluir cashback en "Ingresos del mes" para que coincida con la definición que usa
   // el resto de la app (Resumen: recurrentes + extras + cashback). Antes el PDF no lo incluía
@@ -5181,7 +5201,8 @@ async function buildMonthlyPDF(state, monthKey) {
   // v88: fondo de emergencia — reemplaza la card de "Score crediticio" (esa función se
   // simplificó en la app a solo un tip, ya no hay forma de registrar históricos desde la UI)
   const emergencyPocket = pockets.find(p => /emergencia/i.test(p.name));
-  const emergencyMonths = (emergencyPocket && totalExpenses > 0) ? (emergencyPocket.amount / totalExpenses) : null;
+  const typicalExpense = window.FPCore.expenseBaseline(state, monthKey);
+  const emergencyMonths = (emergencyPocket && typicalExpense > 0) ? (emergencyPocket.amount / typicalExpense) : null;
 
   // Tarjetas de métricas en grid 2x3
   const cards = [
@@ -5653,10 +5674,13 @@ async function buildAnnualPDF(state, year) {
 
   // Filtrar transacciones del año
   const monthsOfYear = [];
+  // v120 FIX: entran todos los meses con registros hasta hoy. Antes un mes con ingresos pero sin gastos no contaba, y los meses futuros
+  // entraban solo por tener cuotas ya programadas (gastos que aún no ocurren).
+  const thisMonth = window.FPCore.monthKey(new Date());
   for (let m = 1; m <= 12; m++) {
     const key = `${year}-${String(m).padStart(2, '0')}`;
-    if (state.transactions && state.transactions[key]) {
-      monthsOfYear.push({ key, txs: state.transactions[key], extras: (state.extraIncomes && state.extraIncomes[key]) || [] });
+    if (key <= thisMonth && window.FPCore.monthHasActivity(state, key)) {
+      monthsOfYear.push({ key, txs: (state.transactions && state.transactions[key]) || [], extras: (state.extraIncomes && state.extraIncomes[key]) || [] });
     }
   }
 
@@ -5688,11 +5712,7 @@ async function buildAnnualPDF(state, year) {
     // extrapolar el ingreso recurrente ACTUAL hacia atrás en todo el año. Si tu salario cambió
     // durante el año, antes este cálculo mostraba tu ingreso de HOY multiplicado por 12 meses,
     // en vez de lo que realmente ganaste mes a mes.
-    if (state.monthlyIncomes && state.monthlyIncomes[m.key]) {
-      totalAnnualIncome += state.monthlyIncomes[m.key].reduce((s, i) => s + (parseFloat(i.amount) || 0), 0);
-    } else {
-      totalAnnualIncome += (state.incomes || []).reduce((s, i) => s + (i.amount || 0), 0);
-    }
+    totalAnnualIncome += window.FPCore.monthRecurringIncome(state, m.key);
   });
   totalAnnualIncome += totalAnnualExtras + totalAnnualCashback;
 
@@ -5764,7 +5784,7 @@ async function buildAnnualPDF(state, year) {
   doc.text('Desglose por mes', 14, y);
 
   const monthBody = monthsOfYear.map(m => {
-    const monthName = new Date(m.key + '-01').toLocaleDateString('es-CO', { month: 'long' });
+    const monthName = new Date(m.key + '-01T12:00:00').toLocaleDateString('es-CO', { month: 'long' });
     // FIX: mismo criterio que el resto de la app — los pagos de tarjeta son transferencias
     // internas, no gastos nuevos, así que no deben sumarse aquí (si no, se cuentan dos veces:
     // una cuando compraste con la tarjeta, otra cuando pagaste el extracto).
@@ -5815,7 +5835,7 @@ async function buildAnnualPDF(state, year) {
         return !isCardPay;
       });
       const expenses = realTx.reduce((s, t) => s + (t.amount || 0), 0);
-      const monthName = new Date(m.key + '-01').toLocaleDateString('es-CO', { month: 'long' });
+      const monthName = new Date(m.key + '-01T12:00:00').toLocaleDateString('es-CO', { month: 'long' });
       return { key: m.key, name: monthName.charAt(0).toUpperCase() + monthName.slice(1), expenses };
     });
 
@@ -5998,7 +6018,7 @@ async function buildAnnualPDF(state, year) {
         if (window.FPCore) {
           try { const r = window.FPCore.sanitizeState(loaded); if (r.fixes > 0) console.log('🧹 Datos corregidos al cargar:', r.fixes); } catch (e) {}
         }
-        state = { ...DEFAULT_STATE, ...loaded };
+        state = { ...JSON.parse(JSON.stringify(DEFAULT_STATE)), ...loaded };
         if (!state.budgets) state.budgets = { [currentMonth]: { ...DEFAULT_BUDGETS } };
         if (!state.transactions) state.transactions = {};
         if (!state.extraIncomes) state.extraIncomes = {};
@@ -6010,7 +6030,7 @@ async function buildAnnualPDF(state, year) {
         // nuevas creadas de ahora en adelante (ver EMPTY_STATE).
         if (!state.plan) {
           state.plan = 'pro';
-          try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch(e) {}
+          saveState();
         }
         
         // v58: MIGRACIÓN ─ si tiene ingresos viejos pero NO monthlyIncomes para mes actual,
@@ -6029,7 +6049,7 @@ async function buildAnnualPDF(state, year) {
                 recurringId: i.id
               }));
             console.log('✓ v58 migración: ingresos copiados al mes actual', currentMonth);
-            try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch(e) {}
+            saveState();
           }
         }
         // v116: al abrir la app, el presupuesto del mes actual se hereda del anterior si todavía está vacío
@@ -6044,7 +6064,7 @@ async function buildAnnualPDF(state, year) {
               if (Object.values(next).some(v => parseFloat(v) > 0)) {
                 state.budgets[currentMonth] = next;
                 state.budgetRolled[currentMonth] = true;
-                try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch(e) {}
+                saveState();
               }
             }
           }
@@ -6066,6 +6086,8 @@ async function buildAnnualPDF(state, year) {
   window.FP = window.FP || {};
   window.FP.getState = () => state;
   window.FP.getMonth = () => currentMonth;
+  window.FP.replaceState = (s) => { state = { ...JSON.parse(JSON.stringify(DEFAULT_STATE)), ...s }; };   // adopta datos que llegaron de la nube u otro módulo, sin dibujar
+  window.FP.emptyState = () => JSON.parse(JSON.stringify(EMPTY_STATE));
   window.FP.getCategories = () => CATEGORIES.map(c => ({ id: c.id, label: c.label, icon: c.icon }));
   window.FP.isCardPayment = (t) => isCardPayment(t);
   window.FP.fmt = (n) => fmt(n);
@@ -6077,8 +6099,14 @@ async function buildAnnualPDF(state, year) {
   window.FP.getMonthLabel = (m) => getMonthLabel(m);
   window.FP.getIncome = () => ({ recurring: totalIncome(), extras: totalMonthExtraIncome(), cashback: totalMonthCashback() });
 
+  let storageWarned = false;
   function saveState() {
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch(e) {}
+    window._fpSavingState = true;
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
+    catch(e) {
+      console.error('No se pudo guardar en este equipo:', e);
+      if (!storageWarned) { storageWarned = true; toastError('No se pudo guardar', 'El almacenamiento de este navegador está lleno o bloqueado. Exporta tus datos y libera espacio.', 9000); }
+    } finally { window._fpSavingState = false; }
   }
 
   // ============================================================
@@ -6087,6 +6115,10 @@ async function buildAnnualPDF(state, year) {
   const PLAN_RANK = { free: 0, pro: 1 };
   const PLAN_LABEL = { free: '🆓 Gratis', pro: '⭐ Pro' };
   const FREE_LIMITS = { pockets: 5, debts: 1, goals: 1 };
+
+  function targetUtilizationPct() {
+    return (state.targetUtilization !== undefined && state.targetUtilization !== null) ? state.targetUtilization : 3;
+  }
 
   function getUserPlan() {
     return state.plan || 'pro';
@@ -6113,6 +6145,24 @@ async function buildAnnualPDF(state, year) {
   window.hasPlanAccess = hasPlanAccess;
 
   // Card de "mejora tu plan" reutilizable — se muestra en vez del contenido bloqueado
+  // v120 FIX: el aviso "función Pro" reemplazaba para siempre el contenido de la sección. Como la app se dibuja una vez antes de conocer tu plan, un
+  // usuario Pro que entraba por primera vez en un equipo veía Mis Deudas bloqueada hasta recargar. Ahora el aviso se pone y se quita.
+  function setSectionLocked(sectionId, featureName, description) {
+    const section = document.getElementById(sectionId);
+    if (!section) return false;
+    const locked = !hasPlanAccess('pro');
+    let notice = section.querySelector(':scope > .fp-lock');
+    if (locked && !notice) {
+      notice = document.createElement('div');
+      notice.className = 'fp-lock';
+      notice.innerHTML = renderUpgradePrompt(featureName, 'pro', description);
+      section.prepend(notice);
+    } else if (!locked && notice) notice.remove();
+    section.classList.toggle('fp-locked', locked);
+    return locked;
+  }
+  window.setSectionLocked = setSectionLocked;
+
   function renderUpgradePrompt(featureName, requiredPlan, description) {
     const label = PLAN_LABEL[requiredPlan] || PLAN_LABEL.pro;
     return `
@@ -6312,23 +6362,9 @@ async function buildAnnualPDF(state, year) {
     if (!['free', 'pro'].includes(newPlan)) return;
     state.plan = newPlan;
 
-    // FIX: antes esto llamaba saveState() (que dispara el guardado a la nube con 1.5s de
-    // espera) y recargaba a los 1000ms — la recarga ganaba la carrera, así que al volver a
-    // cargar, la nube todavía tenía el plan VIEJO y lo traía de vuelta, deshaciendo el cambio.
-    // Ahora guardamos directo a Supabase y esperamos de verdad a que termine antes de recargar.
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch(e) {}
+    saveState();
     toastSuccess('Plan cambiado (modo prueba)', `Ahora estás en el plan ${PLAN_LABEL[newPlan]}. Guardando...`);
-
-    try {
-      if (currentUser && supabaseClient) {
-        await supabaseClient.from('dashboard_data').upsert({
-          user_id: currentUser.id,
-          data: state
-        }, { onConflict: 'user_id' });
-      }
-    } catch(e) {
-      console.error('Error guardando plan en la nube:', e);
-    }
+    await syncNow();   // la recarga espera a que la nube lo confirme
 
     location.reload();
   };
@@ -6401,31 +6437,23 @@ async function buildAnnualPDF(state, year) {
     function getRecommendedCard(amount) {
       if (!state.debts || state.debts.length === 0) return null;
       const today = new Date();
-      const currentDay = today.getDate();
-      const tasaDiaria = (state.interestRate || 7.87) / 100 / 365;
+      const targetPct = targetUtilizationPct();
 
       const candidates = state.debts.map(d => {
         if (!d.cutoffDay) return null;
-        let nextCutoff;
-        if (currentDay <= d.cutoffDay) {
-          nextCutoff = clampedDate(today.getFullYear(), today.getMonth(), d.cutoffDay);
-        } else {
-          nextCutoff = clampedDate(today.getFullYear(), today.getMonth() + 1, d.cutoffDay);
-        }
-        const daysUntilCutoff = Math.ceil((nextCutoff - today) / (1000 * 60 * 60 * 24));
         // Float total = días entre compra y pago (aprox 5 días después del corte)
-        const floatDays = Math.max(1, daysUntilCutoff + 5);
-        const floatGain = amount * tasaDiaria * floatDays;
+        const floatDays = Math.max(1, window.FPCore.nextCutoff(d.cutoffDay, today).daysLeft + 5);
+        const floatGain = amount * window.FPCore.rateForDays(state.interestRate || 0, floatDays);   // v120: con TU tasa (antes, si no tenías, suponía 7,87 %)
         // FIX: usar el % de cashback REAL configurado para esta tarjeta, no un 1% fijo para todas.
         // Antes esto asumía que todas las tarjetas dan el mismo cashback, lo que podía recomendar
         // la tarjeta equivocada si alguna da más o menos que 1%.
         const cbPercent = (d.cashbackPercent === undefined || d.cashbackPercent === null) ? 1 : d.cashbackPercent;
         const cashback = amount * (cbPercent / 100);
 
-        // Verificar si esta compra excedería el 3% utilización
+        // Verificar si esta compra excedería tu objetivo de utilización
         const newBalance = d.balance + amount;
         const newUtilization = d.payment > 0 ? (newBalance / d.payment) * 100 : 0;
-        const exceeds3pct = newUtilization > 3;
+        const exceeds3pct = newUtilization > targetPct;
         const exceeds10pct = newUtilization > 10;
 
         return {
@@ -6494,7 +6522,7 @@ async function buildAnnualPDF(state, year) {
             html += `<span style="font-size: 11px;">Beneficio total: <strong>+${fmt(best.totalBenefit)}</strong> (cashback ${best.cbPercent}% + float) vs +${fmt(selected.totalBenefit)} con ${esc(selected.card.name)}</span>`;
             html += `</div>`;
           } else if (selected.exceeds3pct) {
-            html += `<div style="margin-top: 8px; font-size: 11px; color: var(--warning-text);">⚠️ Esta compra subirá tu utilización a ${selected.newUtilization.toFixed(1)}% (sobre el 3% objetivo)</div>`;
+            html += `<div style="margin-top: 8px; font-size: 11px; color: var(--warning-text);">⚠️ Esta compra subirá tu utilización a ${selected.newUtilization.toFixed(1)}% (tu objetivo es ${targetUtilizationPct()}%)</div>`;
           }
 
           cashbackInfo.style.display = 'block';
@@ -6641,12 +6669,10 @@ async function buildAnnualPDF(state, year) {
   // Total de ingresos del mes activo: usa snapshot si existe, sino plantillas (legacy)
   const totalIncome = () => {
     if (!state.monthlyIncomes) state.monthlyIncomes = {};
-    const monthIncomes = getMonthlyIncomes(currentMonth);
-    if (monthIncomes && monthIncomes.length > 0) {
-      return monthIncomes.reduce((s, i) => s + (parseFloat(i.amount) || 0), 0);
-    }
-    // Fallback legacy (cuando no hay monthlyIncomes inicializado)
-    return (state.incomes || []).reduce((s, i) => s + i.amount * (FREQ[i.frequency] || 0), 0);
+    // v120 FIX: si el mes quedaba sin ingresos (uno pasado sin registros, o uno donde los borraste) se sumaban las plantillas y aparecía
+    // un sueldo que no existió, distinto del que mostraban las gráficas. Ahora es la misma función que usan Análisis y los reportes.
+    getMonthlyIncomes(currentMonth);
+    return window.FPCore.monthRecurringIncome(state, currentMonth);
   };
   const totalMonthCashback = () => {
     const txs = state.transactions[currentMonth] || [];
@@ -6682,6 +6708,7 @@ async function buildAnnualPDF(state, year) {
     return false;
   }
   window.isCardPayment = isCardPayment;
+  const isCardPaymentCategory = (id) => id === 'pagoTarjeta' || id === 'pago-tarjeta' || isCardPayment({ category: id });
   
   // v65: totalSpent ahora excluye pagos de tarjeta (transferencias internas, no gastos reales)
   function totalSpent() { 
@@ -6717,7 +6744,7 @@ async function buildAnnualPDF(state, year) {
     const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = url; a.download = 'mis-finanzas-' + new Date().toISOString().split('T')[0] + '.json';
+    a.href = url; a.download = 'mis-finanzas-' + getTodayLocal() + '.json';
     a.click(); URL.revokeObjectURL(url);
   };
   window.importData = function() { document.getElementById('import-file').click(); };
@@ -6735,10 +6762,12 @@ async function buildAnnualPDF(state, year) {
           type: 'warning'
         });
         if (confirmed) {
-          state = { ...DEFAULT_STATE, ...i };
-          saveState(); populateMonths(); renderAll(); alert('Importado');
+          if (!i || typeof i !== 'object' || Array.isArray(i) || !Array.isArray(i.pockets)) throw new Error('formato');
+          state = { ...JSON.parse(JSON.stringify(DEFAULT_STATE)), ...i, plan: getUserPlan() };
+          saveState(); loadState();   // loadState corrige números guardados como texto y vuelve a dibujar todo
+          toastSuccess('Datos importados', 'Tu tablero ya muestra el contenido del archivo');
         }
-      } catch(err) { alert('Archivo inválido'); }
+      } catch(err) { toastError('Archivo inválido', 'Elige un archivo .json exportado desde FinanzasPro'); }
     };
     r.readAsText(f); e.target.value = '';
   });
@@ -6918,39 +6947,13 @@ async function buildAnnualPDF(state, year) {
   };
 
   // ============================================================
-  // v62: REGLA AUTOMÁTICA "FIN DE MES"
-  // Si una nómina cae los últimos 5 días del mes, se cuenta al mes siguiente
+  // v62: REGLA AUTOMÁTICA "FIN DE MES": una nómina que cae del 26 en adelante cuenta para el mes siguiente
   // ============================================================
-  const END_OF_MONTH_THRESHOLD = 5; // últimos 5 días
-  
   // Dado un día del mes (1-31), año y mes (0-11), retorna el "mes contable" YYYY-MM
   // que aplica según la regla automática.
   function getAccountingMonth(year, month, paymentDay, monthAssignment) {
-    // monthAssignment: 'auto' | 'same' | 'next'
-    // 'same': siempre el mes calendario
-    // 'next': siempre el mes siguiente
-    // 'auto': últimos 5 días → siguiente, sino mismo
-    
-    if (monthAssignment === 'same') {
-      return `${year}-${String(month + 1).padStart(2, '0')}`;
-    }
-    
-    if (monthAssignment === 'next') {
-      const next = new Date(year, month + 1, 1);
-      return `${next.getFullYear()}-${String(next.getMonth() + 1).padStart(2, '0')}`;
-    }
-    
-    // auto: depende del día
-    // Días en este mes
-    const daysInMonth = new Date(year, month + 1, 0).getDate();
-    const daysFromEnd = daysInMonth - paymentDay;
-    
-    if (daysFromEnd < END_OF_MONTH_THRESHOLD) {
-      // Cae en los últimos 5 días → al mes siguiente
-      const next = new Date(year, month + 1, 1);
-      return `${next.getFullYear()}-${String(next.getMonth() + 1).padStart(2, '0')}`;
-    }
-    return `${year}-${String(month + 1).padStart(2, '0')}`;
+    // 'same': el mes calendario · 'next': el siguiente · 'auto': del día 26 en adelante cuenta para el siguiente (src/core/finance.ts)
+    return window.FPCore.accountingMonth(year, month, paymentDay, monthAssignment);
   }
   window.getAccountingMonth = getAccountingMonth;
 
@@ -6990,7 +6993,7 @@ async function buildAnnualPDF(state, year) {
               </select>
             </div>
             <div style="background: rgba(127, 119, 221, 0.08); border-radius: 8px; padding: 10px; font-size: 11px; color: var(--text-secondary); line-height: 1.5;">
-              💡 <strong>Ejemplo:</strong> Si tu nómina cae el 28 y eliges "Automático", se contará como ingreso del mes SIGUIENTE (porque cae en los últimos 5 días).
+              💡 <strong>Ejemplo:</strong> Si tu nómina cae el 28 y eliges "Automático", se contará como ingreso del mes SIGUIENTE (la regla aplica del día 26 en adelante).
             </div>
           </div>
         </div>
@@ -8073,7 +8076,7 @@ async function buildAnnualPDF(state, year) {
       if (extra && extra.pocketId) {
         const pocket = state.pockets.find(x => x.id === extra.pocketId);
         if (pocket) {
-          pocket.amount = Math.max(0, pocket.amount - extra.amount);
+          pocket.amount = pocket.amount - extra.amount;   // v120: sin recorte en cero; si ya gastaste ese dinero, el bolsillo debe quedar en negativo
         }
       }
       state.extraIncomes[month] = state.extraIncomes[month].filter(e => e.id !== id);
@@ -8140,9 +8143,8 @@ async function buildAnnualPDF(state, year) {
     document.getElementById('extra-total').textContent = extraTotal > 0 ? '+' + fmt(extraTotal) : '—';
 
     // Total grand: ingresos recurrentes + extras + cashback
-    const recurrent = totalIncome();
-    const cashback = currentExtraMonth === currentMonth ? totalMonthCashback() : 0;
-    const grandTotal = recurrent + extraTotal + cashback;
+    // v120 FIX: con otro mes elegido en esta lista, sumaba el salario del mes del tablero y dejaba el cashback en cero
+    const grandTotal = window.FPCore.monthIncome(state, currentExtraMonth);
     document.getElementById('extra-grand-total').textContent = fmt(grandTotal);
 
     // v86: refrescar también el resumen visual de arriba
@@ -8459,7 +8461,7 @@ async function buildAnnualPDF(state, year) {
 
     state.debts.push({
       id: Date.now(),
-      name: n, balance: b, rate: r, payment: p,
+      name: n, balance: b, rate: window.FPCore.cardRateToAnnual(r), payment: p,
       cutoffDay: co, bank, brand, lastDigits,
       cashbackPercent: cashback, benefits
     });
@@ -8615,10 +8617,10 @@ async function buildAnnualPDF(state, year) {
             </div>
             
             <div>
-              <label style="font-size: 12px; color: var(--text-secondary); display: block; margin-bottom: 4px; font-weight: 500;">Tasa interés (% mensual, opcional)</label>
-              <input type="number" id="edit-card-rate" value="${card.rate || 0}" min="0" max="10" step="0.01" placeholder="Ej: 2.5" style="width: 100%; padding: 10px 12px; height: 42px;" />
+              <label style="font-size: 12px; color: var(--text-secondary); display: block; margin-bottom: 4px; font-weight: 500;">Tasa de interés anual (% E.A., opcional)</label>
+              <input type="number" id="edit-card-rate" value="${card.rate || 0}" min="0" max="100" step="0.01" placeholder="Ej: 26" style="width: 100%; padding: 10px 12px; height: 42px;" />
               <p style="font-size: 11px; color: var(--text-tertiary); margin: 4px 0 0;">
-                💡 Solo si la usas para diferir compras a cuotas con interés
+                💡 Está en tu extracto como "tasa E.A.". Si solo tienes la mensual (ej: 2,1), escríbela y la convertimos.
               </p>
             </div>
             
@@ -8715,7 +8717,7 @@ async function buildAnnualPDF(state, year) {
     card.balance = balance;
     card.cutoffDay = cutoffDay;
     card.lastDigits = lastDigits;
-    card.rate = rate;
+    card.rate = window.FPCore.cardRateToAnnual(rate);
     
     saveState();
     closeEditCardModal();
@@ -9546,6 +9548,7 @@ async function buildAnnualPDF(state, year) {
     let cardIdNum = null;
     let pocketIdNum = null;
     let payCardIdNum = null;
+    let payApplied = null;   // v120: lo que el pago descontó de verdad (si pagas de más, es menos que el monto)
 
     if (method === 'tarjeta' && cardId) {
       // En tarjeta SIEMPRE se carga el TOTAL (porque la tarjeta paga todo)
@@ -9599,6 +9602,7 @@ async function buildAnnualPDF(state, year) {
         const previousBalance = payCard.balance || 0;
         payCard.balance = Math.max(0, previousBalance - a);
         const realPaid = previousBalance - payCard.balance;
+        payApplied = realPaid;
         if (typeof toastSuccess === 'function') {
           if (a > previousBalance) {
             toastSuccess('Pago aplicado', `${payCard.name}: $${realPaid.toLocaleString('es-CO')} aplicado. ¡Tarjeta saldada! 🎉`);
@@ -9624,6 +9628,7 @@ async function buildAnnualPDF(state, year) {
       cashback: cashback,
       createdAt: Date.now()
     };
+    if (payApplied !== null) newTx.payApplied = payApplied;
     
     // Agregar info si es compartido O prestado
     if (isShared || isLent) {
@@ -9674,7 +9679,15 @@ async function buildAnnualPDF(state, year) {
       
       // Ajustar la transacción inicial: su monto debe ser la cuota, no el total
       // Pero ojo: el cupo ya se ocupó con el TOTAL en card.balance += totalAmount (correcto)
-      newTx.amount = cuotaAmounts[0];
+      // v120 FIX: si la compra es compartida o prestada, tu gasto de cada mes es solo TU parte de la cuota; la tarjeta carga la cuota completa
+      // (installment.cardAmount). Antes una compra prestada a cuotas contaba entera como gasto tuyo.
+      const isSplit = isShared || isLent;
+      const myShares = isSplit ? (() => {
+        const shares = cuotaAmounts.map(c => Math.round(c * (myAmount / totalAmount)));
+        if (!interestRate) shares[shares.length - 1] += Math.round(myAmount) - shares.reduce((x, y) => x + y, 0);   // sin interés suman exacto tu parte
+        return shares;
+      })() : cuotaAmounts;
+      newTx.amount = myShares[0];
       newTx.totalAmount = totalAmount;
       newTx.cashback = cashback / installmentCount; // El cashback proporcional por cuota
       newTx.installment = {
@@ -9687,6 +9700,7 @@ async function buildAnnualPDF(state, year) {
         interestRate: interestRate,
         startMonth: installmentStartMonth
       };
+      if (isSplit) newTx.installment.cardAmount = cuotaAmounts[0];
       
       // La primera cuota va al mes de inicio elegido (puede no ser el mes de la compra)
       const firstMonth = installmentStartMonth;
@@ -9706,7 +9720,7 @@ async function buildAnnualPDF(state, year) {
           id: Date.now() + i * 1000 + Math.floor(Math.random() * 1000),
           date: futureDateStr,
           desc: d + ` (cuota ${i}/${installmentCount})`,
-          amount: cuotaAmounts[i - 1],
+          amount: myShares[i - 1],
           category: c,
           paymentMethod: method,
           cardId: cardIdNum,
@@ -9725,6 +9739,7 @@ async function buildAnnualPDF(state, year) {
             startMonth: installmentStartMonth
           }
         };
+        if (isSplit) futureTx.installment.cardAmount = cuotaAmounts[i - 1];
         
         if (!state.transactions[futureMonth]) state.transactions[futureMonth] = [];
         state.transactions[futureMonth].push(futureTx);
@@ -9845,6 +9860,8 @@ async function buildAnnualPDF(state, year) {
             card.balance = Math.max(0, card.balance - originalTotal);
           }
         }
+        // v120 FIX: si era compartida o prestada, también se quitan las cuentas por cobrar (antes te seguían debiendo una compra que ya no existe)
+        if (Array.isArray(state.debtsToMe)) state.debtsToMe = state.debtsToMe.filter(d => d.txId !== groupId);
         // Eliminar todas las cuotas del grupo
         Object.keys(state.transactions).forEach(month => {
           state.transactions[month] = state.transactions[month].filter(t => !(t.installment && t.installment.groupId === groupId));
@@ -9880,7 +9897,7 @@ async function buildAnnualPDF(state, year) {
     if (tx.payCardId) {
       const payCard = state.debts.find(x => x.id === tx.payCardId);
       if (payCard) {
-        payCard.balance = (payCard.balance || 0) + tx.amount;
+        payCard.balance = window.FPCore.balanceAfterPaymentUndo(payCard.balance, tx);
         if (typeof toastInfo === 'function') {
           toastInfo('Pago revertido', `${payCard.name}: saldo actualizado a $${payCard.balance.toLocaleString('es-CO')}`);
         }
@@ -9913,7 +9930,7 @@ async function buildAnnualPDF(state, year) {
       type: 'danger'
     });
     if (!confirmed) return;
-    state = JSON.parse(JSON.stringify(DEFAULT_STATE));
+    state = { ...JSON.parse(JSON.stringify(DEFAULT_STATE)), plan: getUserPlan() };   // v120: el plan es de la cuenta, no de los datos (antes un usuario Pro quedaba en gratis)
     saveState(); renderAll();
     if (typeof toastSuccess === 'function') toastSuccess('Restablecido', 'Tu dashboard volvió a los valores iniciales');
   };
@@ -9928,7 +9945,7 @@ async function buildAnnualPDF(state, year) {
       type: 'danger'
     });
     if (!confirmed) return;
-    state = { currency: 'COP', pockets: [], incomes: [], debts: [], goals: [], budgets: {}, transactions: {}, monthlyIncomes: {}, extraIncomes: {}, myDebts: [], debtsToMe: [] };
+    state = { currency: 'COP', plan: getUserPlan(), pockets: [], incomes: [], debts: [], goals: [], budgets: {}, transactions: {}, monthlyIncomes: {}, extraIncomes: {}, myDebts: [], debtsToMe: [] };
     saveState(); renderAll();
     if (typeof toastSuccess === 'function') toastSuccess('Datos vaciados', 'Tu dashboard está limpio, listo para empezar de nuevo');
   };
@@ -10353,13 +10370,7 @@ async function buildAnnualPDF(state, year) {
   // completo), pero ahí t.amount ya es la cuota correcta de ESTE mes — si usáramos
   // totalAmount ahí, contaríamos el precio completo cada mes durante toda la
   // financiación. Por eso installment tiene prioridad y usa amount siempre.
-  function getTxCardImpact(t) {
-    if (t.installment) return parseFloat(t.amount) || 0;
-    if ((t.isShared || t.isLent) && t.totalAmount !== undefined && t.totalAmount !== null) {
-      return t.totalAmount;
-    }
-    return parseFloat(t.amount) || 0;
-  }
+  function getTxCardImpact(t) { return window.FPCore.txCardImpact(t); }
 
   function getCardMonthStats(cardId) {
     const txs = state.transactions[currentMonth] || [];
@@ -10443,25 +10454,13 @@ async function buildAnnualPDF(state, year) {
 
   function getCutoffStatus(cutoffDay, cardBalance, cardLimit, cardId) {
     const today = new Date();
-    const currentDay = today.getDate();
-    const currentMonth = today.getMonth();
-    const currentYear = today.getFullYear();
-
-    // Calcular próxima fecha de corte
-    let nextCutoff;
-    if (currentDay <= cutoffDay) {
-      nextCutoff = clampedDate(currentYear, currentMonth, cutoffDay);
-    } else {
-      nextCutoff = clampedDate(currentYear, currentMonth + 1, cutoffDay);
-    }
-
-    const daysLeft = Math.ceil((nextCutoff - today) / (1000 * 60 * 60 * 24));
+    const { date: nextCutoff, daysLeft } = window.FPCore.nextCutoff(cutoffDay, today);
     const dateStr = nextCutoff.toLocaleDateString('es-CO', { day: '2-digit', month: 'long' });
 
     // Calcular utilización actual y cuánto debe pagar para mantener el % objetivo
     // v108: el objetivo ahora lo elige el usuario (antes fijo en 3%, un valor muy exigente
     // que no todo el mundo puede lograr dado su cupo/ingresos). Se guarda en state.targetUtilization.
-    const TARGET_UTILIZATION = (state.targetUtilization !== undefined && state.targetUtilization !== null) ? state.targetUtilization : 3;
+    const TARGET_UTILIZATION = targetUtilizationPct();
     const targetMaxBalance = cardLimit ? (cardLimit * TARGET_UTILIZATION / 100) : 0;
     const utilization = (cardLimit && cardLimit > 0) ? (cardBalance / cardLimit) * 100 : 0;
     
@@ -10487,34 +10486,21 @@ async function buildAnnualPDF(state, year) {
     // bloqueado: todo el saldo es optimizable. Es el caso de quien paga la tarjeta completa antes del corte.
     const cardObj = (state.debts || []).find(x => x.id === cardId);
     const canPrepay = !!(cardObj && cardObj.canPrepayInstallments);
-    const futureInstallments = canPrepay ? 0 : Math.min(futureInstallmentsRaw, Math.max(0, cardBalance));
-    const optimizableBalance = Math.max(0, cardBalance - futureInstallments);
-    
-    const needsPayment = optimizableBalance > targetMaxBalance;
-    // FIX: el pago recomendado debe calcularse sobre optimizableBalance (el saldo que
-    // SÍ puedes reducir pagando), no sobre cardBalance completo. Antes esto ignoraba que
-    // parte del saldo está bloqueado por cuotas futuras (ej. una compra a cuotas que no se
-    // puede adelantar sin pagar el diferido completo), así que recomendaba pagar de más —
-    // exactamente el monto de las cuotas pendientes que de todos modos seguirán ahí el
-    // próximo mes sin importar cuánto pagues hoy.
-    let paymentNeeded = needsPayment ? optimizableBalance - targetMaxBalance : 0;
-    // No tiene sentido recomendar menos que la cuota obligatoria del mes
-    if (paymentNeeded < currentMonthInstallmentSum) paymentNeeded = currentMonthInstallmentSum;
-    
-    // ¿Es posible llegar a 3% considerando cuotas futuras inmóviles?
+    // v120 FIX: el pago se calcula sobre el saldo TOTAL (lo que se reporta a las centrales), con tope en lo que sí puedes pagar. Antes se restaba
+    // el objetivo solo a la parte optimizable y, con cuotas activas, el pago recomendado se quedaba corto y no llegabas a tu meta.
+    const plan = window.FPCore.cutoffPayment({ balance: cardBalance, limit: cardLimit, targetPct: TARGET_UTILIZATION, lockedRaw: futureInstallmentsRaw, canPrepay, monthInstallments: currentMonthInstallmentSum });
+    const futureInstallments = plan.locked;
+    const optimizableBalance = plan.optimizable;
+    const needsPayment = plan.needsPayment;
+    const canReachTarget = plan.canReachTarget;
     const minPossibleBalance = futureInstallments;
     const minPossibleUtilization = cardLimit > 0 ? (minPossibleBalance / cardLimit) * 100 : 0;
-    const canReachTarget = minPossibleBalance <= targetMaxBalance;
-
-    // v115: valores "unificados" — cuando NO se puede llegar al objetivo elegido
-    // (hay cuotas futuras bloqueando más cupo del que el objetivo permitiría),
-    // lo correcto es recomendar pagar TODO lo optimizable (para llegar al mínimo
-    // posible), no una resta parcial contra el objetivo inalcanzable. Antes cada
-    // pantalla (alertas, notificaciones, banner del dashboard) hacía su propia
-    // cuenta sin este chequeo, y solo la tarjeta lo tenía bien — por eso salían
-    // números distintos en cada lado para la misma tarjeta.
-    const recommendedPayment = needsPayment ? (canReachTarget ? paymentNeeded : optimizableBalance) : 0;
+    // Mismo número en alertas, notificaciones, tarjeta y próximos pagos
+    const paymentNeeded = plan.payment;
+    const recommendedPayment = plan.payment;
     const recommendedUtilization = canReachTarget ? TARGET_UTILIZATION : minPossibleUtilization;
+    // Por encima del objetivo, pero todo lo que queda son cuotas futuras: no hay nada que pagar antes, y tampoco está "óptima"
+    const lockedAboveTarget = !needsPayment && cardLimit > 0 && cardBalance - targetMaxBalance >= 1;
 
     let baseInfo;
     if (daysLeft <= 0) {
@@ -10550,6 +10536,7 @@ async function buildAnnualPDF(state, year) {
       minPossibleBalance,
       minPossibleUtilization,
       canReachTarget,
+      lockedAboveTarget,
       recommendedPayment,
       recommendedUtilization
     };
@@ -10591,8 +10578,7 @@ async function buildAnnualPDF(state, year) {
       const pocketWasDeleted = g.pocketId && !linkedPocket;
       const current = linkedPocket ? linkedPocket.amount : (g.current || 0);
 
-      const pct = Math.min(100, Math.round((current / g.target) * 100));
-      const rem = Math.max(0, g.target - current);
+      const { pct, remaining: rem } = window.FPCore.goalProgress(current, g.target);
 
       // Bloque de seguimiento: vinculado (con link real) / bolsillo eliminado (aviso) / manual (input)
       let trackingHtml;
@@ -11409,7 +11395,7 @@ async function buildAnnualPDF(state, year) {
     document.getElementById('edit-tx-date').value = tx.date || '';
     document.getElementById('edit-tx-method').value = tx.paymentMethod || 'efectivo';
     // v82: mostrar el % equivalente de cashback (no el valor en pesos guardado)
-    const origCbPercent = (tx.amount > 0) ? ((tx.cashback || 0) / tx.amount) * 100 : 0;
+    const origCbPercent = window.FPCore.cashbackPercentOf(tx);   // v120 FIX: sobre lo cargado a la tarjeta, no sobre tu parte
     document.getElementById('edit-tx-cashback-percent').value = Math.round(origCbPercent * 100) / 100;
     if (typeof window.updateEditCashbackHint === 'function') window.updateEditCashbackHint();
 
@@ -11460,6 +11446,11 @@ async function buildAnnualPDF(state, year) {
       methodSel._v38listener = true;
     }
 
+    if (catSel && !catSel._v38listener) {
+      catSel.addEventListener('change', updateEditTxFieldsVisibility);
+      catSel._v38listener = true;
+    }
+
     // Listener para preview de cambios en saldos
     ['edit-tx-amount', 'edit-tx-method', 'edit-tx-card', 'edit-tx-pocket', 'edit-tx-cashback-percent'].forEach(id => {
       const el = document.getElementById(id);
@@ -11504,7 +11495,7 @@ async function buildAnnualPDF(state, year) {
 
     // Pago de tarjeta: mostrar selector de tarjeta a pagar si la categoría es "pagar tarjeta"
     const cat = document.getElementById('edit-tx-category')?.value || '';
-    const isPagoTarjeta = cat === 'pagoTarjeta' || cat === 'pago-tarjeta' || cat === 'pago_tarjeta';
+    const isPagoTarjeta = isCardPaymentCategory(cat);
     if (payCardRow) payCardRow.style.display = isPagoTarjeta ? '' : 'none';
   }
 
@@ -11608,6 +11599,10 @@ async function buildAnnualPDF(state, year) {
       closeEditTxModal();
       return;
     }
+
+    // v120: una cuota pertenece a un grupo (misma tarjeta, mismo total). Editarla como un gasto suelto descuadraba el saldo de la tarjeta y,
+    // en compras compartidas, reemplazaba la cuota por tu parte de la compra completa.
+    if (orig.installment) { saveInstallmentEdit(orig, month, txIndex); return; }
 
     // Recoger valores nuevos
     const newDesc = (document.getElementById('edit-tx-desc')?.value || '').trim();
@@ -11758,6 +11753,11 @@ async function buildAnnualPDF(state, year) {
       return;
     }
 
+    if (isCardPaymentCategory(newCategory) && !newPayCardId) {
+      if (typeof toastError === 'function') toastError('Falta la tarjeta', 'Elige qué tarjeta estás pagando');
+      return;
+    }
+
     // ===========================================================
     // PASO 1: REVERTIR EFECTOS DEL GASTO ORIGINAL
     // ===========================================================
@@ -11784,7 +11784,7 @@ async function buildAnnualPDF(state, year) {
     if (orig.payCardId) {
       const oldPayCard = state.debts.find(d => d.id === orig.payCardId);
       if (oldPayCard) {
-        oldPayCard.balance = (oldPayCard.balance || 0) + (orig.amount || 0);
+        oldPayCard.balance = window.FPCore.balanceAfterPaymentUndo(oldPayCard.balance, orig);
       }
     }
     
@@ -11831,11 +11831,16 @@ async function buildAnnualPDF(state, year) {
       if (cc && cc.balance < 0) cc.balance = 0;
     });
     // Si nuevo es pago de tarjeta, descontar saldo de la tarjeta pagada
-    const isPagoTarjeta = newCategory === 'pagoTarjeta' || newCategory === 'pago-tarjeta' || newCategory === 'pago_tarjeta';
+    // v120 FIX: también las categorías propias marcadas como pago de tarjeta. Antes, al editar uno de esos pagos, la deuda volvía a la tarjeta
+    // y el pago no se aplicaba de nuevo.
+    let newPayApplied = null;
+    const isPagoTarjeta = isCardPaymentCategory(newCategory);
     if (isPagoTarjeta && newPayCardId) {
       const newPayCard = state.debts.find(d => d.id === newPayCardId);
       if (newPayCard) {
-        newPayCard.balance = Math.max(0, (newPayCard.balance || 0) - newAmount);
+        const before = newPayCard.balance || 0;
+        newPayCard.balance = Math.max(0, before - newAmount);
+        newPayApplied = before - newPayCard.balance;
       }
     }
 
@@ -11855,6 +11860,7 @@ async function buildAnnualPDF(state, year) {
       cashback: (newMethod === 'tarjeta') ? newCashback : 0,
       updatedAt: Date.now()
     };
+    if (newPayApplied !== null) updatedTx.payApplied = newPayApplied; else delete updatedTx.payApplied;
     
     // Actualizar campos de gasto compartido o prestado
     if (isShared || isLent) {
@@ -11932,6 +11938,38 @@ async function buildAnnualPDF(state, year) {
       toastSuccess('✅ Movimiento actualizado', `${updatedTx.desc} · ${fmt(updatedTx.amount)}`);
     }
 
+    closeEditTxModal();
+  }
+
+  // Descripción y categoría cambian en TODAS las cuotas de la compra; la fecha, solo en esta. Lo demás define la compra completa.
+  function saveInstallmentEdit(orig, month, txIndex) {
+    const val = (id) => (document.getElementById(id)?.value || '').trim();
+    const desc = val('edit-tx-desc').replace(/ \(cuota \d+\/\d+\)$/, '');
+    const category = val('edit-tx-category') || orig.category;
+    const date = val('edit-tx-date') || orig.date;
+    if (!desc) { toastError('Falta descripción', 'Escribe una descripción para el movimiento'); return; }
+    if (isCardPaymentCategory(category)) { toastError('Categoría no válida', 'Una compra a cuotas no puede ser un pago de tarjeta'); return; }
+    const amount = parseFloat(val('edit-tx-amount')) || 0;
+    const sharedType = orig.isLent ? 'lent' : orig.isShared ? 'shared' : 'own';
+    const changedCore = Math.abs(amount - (orig.amount || 0)) >= 0.01 || val('edit-tx-method') !== (orig.paymentMethod || '') ||
+      (parseInt(val('edit-tx-card')) || null) !== (orig.cardId || null) || (val('edit-tx-expense-type') || 'own') !== sharedType;
+    Object.values(state.transactions).forEach(list => list.forEach(t => {
+      if (!t.installment || t.installment.groupId !== orig.installment.groupId) return;
+      const suffix = / \(cuota \d+\/\d+\)$/.exec(t.desc || '');
+      t.desc = desc + (suffix ? suffix[0] : '');
+      t.category = category;
+    }));
+    const tx = state.transactions[month][txIndex];
+    tx.date = date;
+    tx.updatedAt = Date.now();
+    const newMonth = date.substring(0, 7);
+    if (newMonth !== month) {
+      state.transactions[month].splice(txIndex, 1);
+      (state.transactions[newMonth] = state.transactions[newMonth] || []).push(tx);
+    }
+    saveState(); populateMonths(); renderAll();
+    if (changedCore) toastInfo('Se guardaron descripción, categoría y fecha', 'Para cambiar monto, tarjeta o reparto de una compra a cuotas, elimínala completa y regístrala de nuevo.', 7000);
+    else toastSuccess('✅ Movimiento actualizado', desc);
     closeEditTxModal();
   }
 
@@ -12217,6 +12255,9 @@ async function buildAnnualPDF(state, year) {
       }
       const subEl = document.getElementById('m-income-detail') || incomeMetric.parentElement.querySelector('.metric-hero-sub');
       if (subEl) subEl.textContent = incomeBreakdown.join(' · ');
+    } else {
+      const subEl = document.getElementById('m-income-detail');
+      if (subEl) subEl.textContent = '';
     }
 
     document.getElementById('m-expense').textContent = exp > 0 ? fmt(exp) : '—';
@@ -12225,6 +12266,10 @@ async function buildAnnualPDF(state, year) {
     if (inc > 0) {
       document.getElementById('m-savings-rate').textContent = `Tasa ahorro: ${((bal/inc)*100).toFixed(0)}%`;
       document.getElementById('m-margin-detail').textContent = spent > 0 ? 'Basado en gastos reales' : 'Basado en presupuesto';
+    } else {
+      // v120: sin ingresos no hay tasa de ahorro (antes se quedaba la del mes que estabas viendo antes)
+      document.getElementById('m-savings-rate').textContent = 'Sin ingresos este mes';
+      document.getElementById('m-margin-detail').textContent = '';
     }
 
     renderHealthScore(sav, incF, expF, debt, balF);
@@ -12944,19 +12989,7 @@ async function buildAnnualPDF(state, year) {
     const stEl = document.getElementById('health-status');
     const tipEl = document.getElementById('health-tip');
     const circleEl = document.getElementById('health-circle-progress');
-    let s = 50;
-    if (exp > 0) {
-      const m = sav / exp;
-      if (m >= 6) s += 25; else if (m >= 3) s += 18; else if (m >= 1) s += 8; else s -= 5;
-    } else if (sav > 0) s += 10;
-    if (inc > 0) {
-      const r = (bal / inc) * 100;
-      if (r >= 20) s += 15; else if (r >= 10) s += 10; else if (r >= 0) s += 3; else s -= 15;
-    }
-    if (sav > debt) s += 10;
-    if (debt === 0 || (inc > 0 && (debt / inc) < 0.5)) s += 5;
-    if (state.pockets.length >= 3) s += 5;
-    s = Math.max(0, Math.min(100, s));
+    const s = window.FPCore.healthScore({ savings: sav, income: inc, monthlyExpense: exp, debt, balance: bal, pocketCount: state.pockets.length });
     sEl.textContent = s;
 
     let st, c, tip;
@@ -13013,7 +13046,8 @@ async function buildAnnualPDF(state, year) {
         // pero duplicado aquí con su propia copia del cálculo que nunca recibió el fix.
         // Ahora reutilizamos getCutoffStatus(), que sí calcula esto bien.
         const status = getCutoffStatus(d.cutoffDay, d.balance, d.payment, d.id);
-        const { daysLeft, dateStr, utilization, needsPayment, targetUtilization, canReachTarget, recommendedPayment, recommendedUtilization, futureInstallments } = status;
+        const { daysLeft, dateStr, utilization, needsPayment, targetUtilization, canReachTarget, recommendedPayment, recommendedUtilization, futureInstallments, lockedAboveTarget } = status;
+        const lockedMsg = `Tu saldo son cuotas futuras (${fmt(futureInstallments)}): no hay nada que adelantar en este corte.`;
 
         const baseId = `cutoff-${d.id}-${daysLeft}`;
 
@@ -13028,20 +13062,20 @@ async function buildAnnualPDF(state, year) {
           : `Tienes ${fmt(futureInstallments)} en cuotas bloqueando cupo — el mínimo posible este ciclo es ${recommendedUtilization.toFixed(1)}%. Paga <strong>${fmt(recommendedPayment)}</strong> para llegar ahí`;
 
         if (daysLeft <= 0) {
-          a.push({ id: baseId, t: 'danger', x: `🚨 <strong>${escapeHtml(d.name)}</strong>: ¡HOY es el corte! Saldo: ${fmt(d.balance)} (${utilization.toFixed(1)}% utilización). ${needsPayment ? `${payMsg} antes del cierre.` : 'Tu utilización ya está óptima.'}` });
+          a.push({ id: baseId, t: 'danger', x: `🚨 <strong>${escapeHtml(d.name)}</strong>: ¡HOY es el corte! Saldo: ${fmt(d.balance)} (${utilization.toFixed(1)}% utilización). ${needsPayment ? `${payMsg} antes del cierre.` : lockedAboveTarget ? lockedMsg : 'Tu utilización ya está óptima.'}` });
         } 
         else if (daysLeft <= 3) {
           if (needsPayment) {
             a.push({ id: baseId, t: 'warning', x: `⚠️ <strong>${escapeHtml(d.name)}</strong>: Corte en ${daysLeft} día${daysLeft > 1 ? 's' : ''} (${dateStr}). Tu utilización es <strong>${utilization.toFixed(1)}%</strong>. ${payMsg} antes del corte.` });
           } else {
-            a.push({ id: baseId, t: 'info', x: `✅ <strong>${escapeHtml(d.name)}</strong>: Corte en ${daysLeft} día${daysLeft > 1 ? 's' : ''} (${dateStr}). Utilización óptima en ${utilization.toFixed(1)}% (≤${targetUtilization}%). No requiere pago anticipado.` });
+            a.push({ id: baseId, t: 'info', x: `✅ <strong>${escapeHtml(d.name)}</strong>: Corte en ${daysLeft} día${daysLeft > 1 ? 's' : ''} (${dateStr}). ${lockedAboveTarget ? `Utilización ${utilization.toFixed(1)}%. ${lockedMsg}` : `Utilización óptima en ${utilization.toFixed(1)}% (≤${targetUtilization}%). No requiere pago anticipado.`}` });
           }
         }
         else if (daysLeft <= 7) {
           if (needsPayment) {
             a.push({ id: baseId, t: 'info', x: `🔔 <strong>${escapeHtml(d.name)}</strong>: Corte en ${daysLeft} días (${dateStr}). Saldo actual: ${fmt(d.balance)} (${utilization.toFixed(1)}%). ${payMsg} antes del corte.` });
           } else {
-            a.push({ id: baseId, t: 'success', x: `✅ <strong>${escapeHtml(d.name)}</strong>: Corte en ${daysLeft} días (${dateStr}). Utilización en ${utilization.toFixed(1)}% — perfecto para tu objetivo.` });
+            a.push({ id: baseId, t: 'success', x: `✅ <strong>${escapeHtml(d.name)}</strong>: Corte en ${daysLeft} días (${dateStr}). ${lockedAboveTarget ? `Utilización ${utilization.toFixed(1)}%. ${lockedMsg}` : `Utilización en ${utilization.toFixed(1)}% — perfecto para tu objetivo.`}` });
           }
         }
         else if (daysLeft <= 14 && needsPayment) {
@@ -13084,7 +13118,7 @@ async function buildAnnualPDF(state, year) {
 
     if (debt > 0 && totalLimit() > 0) {
       const u = (debt / totalLimit()) * 100;
-      if (u < 30) a.push({ id: `util-good-${currentMonth}`, t: 'success', x: `Utilización de crédito en ${u.toFixed(1)}%. Excelente.` });
+      if (u <= 30) a.push({ id: `util-good-${currentMonth}`, t: 'success', x: `Utilización de crédito en ${u.toFixed(1)}%. Excelente.` });
     }
 
     // 4. AVISOS DE CALIDAD DE DATOS (bolsillo en negativo, saldo mayor al cupo, sin presupuesto, movimientos repetidos)
@@ -13141,41 +13175,24 @@ async function buildAnnualPDF(state, year) {
       c.innerHTML = renderUpgradePrompt('Rendimientos de tus ahorros', 'pro', 'Calcula cuánto generan tus ahorros, incluyendo la retención de la DIAN.');
       return;
     }
-    const r = (state.interestRate || 0) / 100;
-    const p = totalPockets();
-    if (r === 0 || p === 0) { c.innerHTML = '<div class="empty-state">Configura tasa</div>'; return; }
-    const aRG = p * r;
-    const dRG = aRG / 365;
-    const UVT = 52374; // UVT 2026 confirmada por Resolución DIAN 000238 de 2025
-    const dT = UVT * 0.055; // umbral diario: interés ≥ 0.055 UVT/día dispara la retención
-    const ex = dRG > dT;
-    // FIX: la retención del 7% se aplica sobre el TOTAL del rendimiento diario una vez se
-    // supera el umbral (no solo sobre el excedente). Así lo confirma la DIAN en el Oficio
-    // 17396 de 2015: "la base gravable es el total del valor del pago... no se debe excluir
-    // el valor que comprende la cuantía inferior o igual al monto a partir del cual se
-    // practica retención". Antes este cálculo restaba el umbral primero, lo que subestimaba
-    // el impuesto y mostraba una renta neta más alta de la real.
-    const mT = ex ? (dRG * 30 * 0.07) : 0;
-    const aT = ex ? (dRG * 365 * 0.07) : 0;
-    const mRG = p * (Math.pow(1 + r, 1/12) - 1);
-    const mRN = mRG - mT;
-    const aRN = aRG - aT;
-    // v116: el aporte mensual de la proyección usa ingreso y gasto TÍPICOS (antes: gasto parcial del mes → proyección inflada)
+    // v120: la cuenta vive en src/core/finance.ts (con pruebas). Usa la tasa de cada bolsillo, no cuenta el efectivo, convierte bien la E.A. a diaria,
+    // toma la UVT del año en curso y revisa el tope de retención por entidad y mes a mes en la proyección.
     const core = window.FPCore;
-    const margin = core
-      ? Math.max(0, core.incomeBaseline(state, currentMonth, totalIncome()) - core.expenseBaseline(state, currentMonth))
-      : Math.max(0, totalIncomeWithCashback() - (totalSpent() || totalBudget()));
-    const eA = aRN / p;
-    const eM = Math.pow(1 + eA, 1/12) - 1;
-    function proj(m, ct) { let b = p; for (let i = 0; i < m; i++) b = b * (1 + eM) + ct; return b; }
+    const { groups, idle, ownRates } = core.savingsGroups(state.pockets, state.interestRate);
+    const ret = core.savingsReturns(groups, idle);
+    if (!ret) { c.innerHTML = '<div class="empty-state">Escribe una tasa general aquí o ponle su tasa E.A. a cada bolsillo (botón ✏️ en Bolsillos).</div>'; return; }
+    const p = ret.principal + ret.idle;
+    const margin = Math.max(0, core.incomeBaseline(state, currentMonth, totalIncome()) - core.expenseBaseline(state, currentMonth));
+    const proj = (m, ct) => ret.project(m, ct);
+    const dRG = ret.dailyNet, mRN = ret.monthlyNet, aRN = ret.annualNet, ex = ret.withholding;
 
     let h = '';
     h += `<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; margin-bottom: 16px;">`;
-    h += `<div class="metric-card"><div class="metric-label">Renta diaria</div><div class="metric-value" style="font-size: 18px; color: var(--success-text);">${fmt(dRG)}</div></div>`;
+    h += `<div class="metric-card"><div class="metric-label">Renta diaria neta</div><div class="metric-value" style="font-size: 18px; color: var(--success-text);">${fmt(dRG)}</div></div>`;
     h += `<div class="metric-card"><div class="metric-label">Renta mensual neta</div><div class="metric-value" style="font-size: 18px; color: var(--success-text);">${fmt(mRN)}</div></div>`;
     h += `<div class="metric-card"><div class="metric-label">Renta anual neta</div><div class="metric-value" style="font-size: 18px; color: var(--success-text);">${fmt(aRN)}</div></div>`;
     h += `</div>`;
-    if (ex) h += `<div class="alert alert-info" style="font-size: 12px;"><strong>Retefuente activa:</strong> Tu rendimiento diario supera el umbral de la DIAN (0.055 UVT), así que Lulo retiene 7% sobre el <strong>total</strong> del rendimiento diario (no solo sobre el excedente).</div>`;
+    if (ex) h += `<div class="alert alert-info" style="font-size: 12px;"><strong>Retefuente activa:</strong> Lo que te paga al día al menos una de tus entidades llega al tope de la DIAN (0,055 UVT = ${fmt(core.uvtFor(new Date().getFullYear()) * core.RETENTION_UVT)}), así que retiene el 7% sobre el <strong>total</strong> del rendimiento de ese día. Los valores de arriba ya lo descuentan.</div>`;
     h += `<p style="font-size: 13px; font-weight: 500; margin: 16px 0 8px;">Proyección con interés compuesto</p>`;
     h += `<table style="width: 100%; font-size: 12px;"><thead><tr style="border-bottom: 0.5px solid var(--border);"><th style="text-align: left; padding: 8px 4px; color: var(--text-secondary); font-weight: 500;">Plazo</th><th style="text-align: right; padding: 8px 4px; color: var(--text-secondary); font-weight: 500;">Sin aportes</th><th style="text-align: right; padding: 8px 4px; color: var(--text-secondary); font-weight: 500;">+ ${fmt(margin)}/mes</th></tr></thead><tbody>`;
     h += `<tr><td style="padding: 8px 4px;">Hoy</td><td style="text-align: right; padding: 8px 4px;">${fmt(p)}</td><td style="text-align: right; padding: 8px 4px;">${fmt(p)}</td></tr>`;
@@ -13184,7 +13201,7 @@ async function buildAnnualPDF(state, year) {
       h += `<tr style="border-top: 0.5px solid var(--border);"><td style="padding: 8px 4px;">En ${lbls[i]}</td><td style="text-align: right; padding: 8px 4px;">${fmt(proj(m, 0))}</td><td style="text-align: right; padding: 8px 4px; color: var(--success-text); font-weight: 500;">${fmt(proj(m, margin))}</td></tr>`;
     });
     h += `</tbody></table>`;
-    h += `<p style="font-size: 11px; color: var(--text-tertiary); margin: 12px 0 0;">Tasa: ${state.interestRate}% E.A. · ${state.interestBank}</p>`;
+    h += `<p style="font-size: 11px; color: var(--text-tertiary); margin: 12px 0 0;">${ownRates ? `Calculado con la tasa de cada bolsillo (promedio ${ret.averageRate.toFixed(2)}% E.A. sobre ${fmt(ret.principal)})` : `Tasa general: ${state.interestRate}% E.A. sobre ${fmt(ret.principal)}`}${ret.idle > 0 ? ` · ${fmt(ret.idle)} sin rendimiento (efectivo o bolsillos sin tasa)` : ''}</p>`;
     c.innerHTML = h;
   }
 
@@ -13206,27 +13223,18 @@ async function buildAnnualPDF(state, year) {
     let gastoTarjetasTotal = 0;
     let cashbackCalculado = 0;
     let floatMensual = 0;
-    const tasaDiaria = ((state.interestRate || 0) / 100) / 365;
 
     (state.debts || []).forEach(d => {
       const cardTxs = txs.filter(t => t.cardId === d.id);
       const cardSpent = cardTxs.reduce((s, t) => s + getTxCardImpact(t), 0);
       gastoTarjetasTotal += cardSpent;
 
-      const cbPercent = (d.cashbackPercent === undefined || d.cashbackPercent === null) ? 1 : d.cashbackPercent;
-      cashbackCalculado += cardSpent * (cbPercent / 100);
+      cashbackCalculado += cardTxs.reduce((s, t) => s + (parseFloat(t.cashback) || 0), 0);   // v120: el cashback que registraste, igual que en Tarjetas e Ingresos
 
       // Float real: días entre la compra promedio y el pago (aprox. corte + 5 días), no 25 fijo
       let floatDays = 25;
-      if (d.cutoffDay) {
-        const today = new Date();
-        const currentDay = today.getDate();
-        const daysUntilCutoff = currentDay <= d.cutoffDay
-          ? d.cutoffDay - currentDay
-          : (clampedDate(today.getFullYear(), today.getMonth() + 1, d.cutoffDay) - today) / (1000 * 60 * 60 * 24);
-        floatDays = Math.max(1, Math.round(daysUntilCutoff + 5));
-      }
-      floatMensual += cardSpent * tasaDiaria * floatDays;
+      if (d.cutoffDay) floatDays = window.FPCore.nextCutoff(d.cutoffDay).daysLeft + 5;
+      floatMensual += cardSpent * window.FPCore.rateForDays(state.interestRate || 0, floatDays);
     });
 
     const beneficioTotal = cashbackCalculado + floatMensual;
@@ -13715,13 +13723,7 @@ async function buildAnnualPDF(state, year) {
   // Helper: calcular próximo vencimiento (día del mes)
   function getNextDueDate(dueDay) {
     if (!dueDay || dueDay < 1 || dueDay > 31) return null;
-    const now = new Date();
-    let due = new Date(now.getFullYear(), now.getMonth(), dueDay);
-    // Si ya pasó este mes, el próximo es el mes siguiente
-    if (due < now) {
-      due = new Date(now.getFullYear(), now.getMonth() + 1, dueDay);
-    }
-    return due;
+    return window.FPCore.nextCutoff(dueDay).date;   // v120 FIX: si vence HOY es hoy (antes saltaba al mes siguiente), y el día 31 se ajusta al mes
   }
   
   // Días faltantes hasta el próximo vencimiento
@@ -13767,7 +13769,7 @@ async function buildAnnualPDF(state, year) {
       type,
       totalAmount: total,
       monthlyPayment: monthly,
-      startDate: startDate || new Date().toISOString().slice(0, 10),
+      startDate: startDate || getTodayLocal(),
       dueDay,
       notes,
       payments: [],
@@ -13785,6 +13787,7 @@ async function buildAnnualPDF(state, year) {
     
     saveState();
     renderMyDebts();
+    renderResumen();   // v120: la deuda nueva cambia el patrimonio neto
     
     if (typeof toastSuccess === 'function') {
       toastSuccess('Deuda registrada', `${name} agregada por ${fmt(total)}`);
@@ -14008,6 +14011,7 @@ async function buildAnnualPDF(state, year) {
     delete debt.paidAt;
     saveState();
     renderMyDebts();
+    renderResumen();
     if (typeof toastSuccess === 'function') toastSuccess('Deuda reactivada', `${esc(debt.name)} vuelve a deudas activas`);
   };
   
@@ -14036,6 +14040,7 @@ async function buildAnnualPDF(state, year) {
     }
     saveState();
     renderMyDebts();
+    renderResumen();
     if (typeof toastSuccess === 'function') toastSuccess('Pago eliminado', 'El pago fue removido del historial');
   };
   
@@ -14084,11 +14089,7 @@ async function buildAnnualPDF(state, year) {
     if (!list) return;
 
     // v106: "Mis Deudas" es una función de plan Pro
-    const section = document.getElementById('section-mis-deudas');
-    if (!hasPlanAccess('pro')) {
-      if (section) section.innerHTML = renderUpgradePrompt('Mis Deudas', 'pro', 'Lleva el control de préstamos personales y lo que le debes a otros.');
-      return;
-    }
+    if (setSectionLocked('section-mis-deudas', 'Mis Deudas', 'Lleva el control de préstamos personales y lo que le debes a otros.')) return;
 
     // v93: resumen de solo lectura de cuotas activas de tarjeta (dato real, no duplicado)
     try { renderCardInstallmentsSummary(); } catch(e) { console.error('❌ Error en renderCardInstallmentsSummary:', e); }
@@ -14365,7 +14366,7 @@ async function buildAnnualPDF(state, year) {
     try {
       const start = new Date();
       start.setDate(start.getDate() - 90);
-      const startStr = start.toISOString().split('T')[0];
+      const startStr = window.FPCore.dayKey(start);
       const url = `https://www.datos.gov.co/resource/32sa-8pi3.json?$where=vigenciadesde >= '${startStr}'&$order=vigenciadesde ASC&$limit=100`;
       const res = await fetch(url);
       if (!res.ok) throw new Error('Fuente histórica no disponible');
@@ -14390,10 +14391,11 @@ async function buildAnnualPDF(state, year) {
   // Obtiene las tasas más recientes. Usa caché si no ha pasado 1 hora (a menos que forceRefresh=true)
   window.fetchExchangeRates = async function(forceRefresh) {
     const isStale = (Date.now() - (fxState.fetchedAt || 0)) > FX_STALE_MS;
-    if (!forceRefresh && !isStale && fxState.trm) {
+    // Sin conexión: se muestra la última tasa conocida sin avisos de error (salvo que tú pidas actualizar)
+    if (!forceRefresh && ((!isStale && fxState.trm) || navigator.onLine === false)) {
       renderExchangeRates();
       renderTrmChart();
-      fetchTrmHistoryBackfill();
+      if (navigator.onLine !== false) fetchTrmHistoryBackfill();
       return;
     }
 
@@ -14419,7 +14421,7 @@ async function buildAnnualPDF(state, year) {
       saveFxCache(fxState);
 
       // v105: guardar el punto de HOY en el historial acumulado (para el gráfico)
-      const todayStr = new Date().toISOString().split('T')[0];
+      const todayStr = getTodayLocal();
       saveTrmHistoryPoint(todayStr, trmRes.valor);
     } catch (e) {
       console.error('❌ Error obteniendo tasas de cambio:', e);
@@ -14586,14 +14588,7 @@ async function buildAnnualPDF(state, year) {
     const tab = e.target.closest('.fin-tab, .side-menu-item');
     if (tab && tab.dataset && tab.dataset.tab === 'conversor') {
       // v103: el Conversor es una función Pro
-      const section = document.getElementById('section-conversor');
-      if (!hasPlanAccess('pro')) {
-        if (section && !section.dataset.locked) {
-          section.innerHTML = renderUpgradePrompt('Conversor de moneda', 'pro', 'Convierte pesos a dólares y otras monedas con la TRM en vivo.');
-          section.dataset.locked = 'true';
-        }
-        return;
-      }
+      if (setSectionLocked('section-conversor', 'Conversor de moneda', 'Convierte pesos a dólares y otras monedas con la TRM en vivo.')) return;
       setTimeout(() => window.fetchExchangeRates(false), 50);
     }
   }, true);
@@ -14609,39 +14604,7 @@ async function buildAnnualPDF(state, year) {
   // Calcula la fecha del PRÓXIMO ocurrencia de un recordatorio
   // Devuelve { date: Date, daysUntil: number } o null si nunca aplica
   function getNextReminderOccurrence(reminder) {
-    if (!reminder || !reminder.date) return null;
-    
-    const [rY, rM, rD] = reminder.date.split('-').map(Number);
-    const origDate = new Date(rY, (rM || 1) - 1, rD || 1);
-    if (isNaN(origDate.getTime())) return null;
-    
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    
-    let nextDate;
-    
-    if (reminder.recurring === 'monthly') {
-      // Próximo día N en el mes actual o siguiente
-      const day = origDate.getDate();
-      nextDate = new Date(today.getFullYear(), today.getMonth(), day);
-      if (nextDate < today) {
-        nextDate = new Date(today.getFullYear(), today.getMonth() + 1, day);
-      }
-    } else if (reminder.recurring === 'yearly') {
-      // Próximo aniversario
-      nextDate = new Date(today.getFullYear(), origDate.getMonth(), origDate.getDate());
-      if (nextDate < today) {
-        nextDate = new Date(today.getFullYear() + 1, origDate.getMonth(), origDate.getDate());
-      }
-    } else {
-      // Único: solo cuenta si es hoy o futuro
-      nextDate = origDate;
-      if (nextDate < today) return null;
-    }
-    
-    const diffMs = nextDate - today;
-    const daysUntil = Math.round(diffMs / (1000 * 60 * 60 * 24));
-    return { date: nextDate, daysUntil };
+    return window.FPCore.nextReminder(reminder);
   }
   
   // Render del banner de alertas
@@ -14672,7 +14635,7 @@ async function buildAnnualPDF(state, year) {
       if (next.daysUntil < 0) return; // ya pasó (caso edge)
       
       // Verificar si el usuario descartó esta ocurrencia específica
-      const occurrenceKey = `${reminderId}_${next.date.toISOString().slice(0,10)}`;
+      const occurrenceKey = `${reminderId}_${window.FPCore.dayKey(next.date)}`;
       if (state._dismissedAlerts && state._dismissedAlerts[occurrenceKey]) return;
       
       alerts.push({
@@ -14770,17 +14733,25 @@ async function buildAnnualPDF(state, year) {
   // Exponer render para que otros módulos lo invoquen
   window.renderReminderAlerts = renderReminderAlerts;
   
-  // Re-render diario: si el usuario deja la app abierta, al cambiar de día se actualiza
-  setInterval(() => {
-    if (document.visibilityState === 'visible') renderReminderAlerts();
-  }, 60 * 60 * 1000); // cada hora
-  
-  // Re-render cuando vuelve a la pestaña
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') {
-      try { renderReminderAlerts(); } catch(e) {}
-    }
-  });
+  // v120: una app instalada puede pasar días abierta. Al cambiar el día se actualizan la fecha de los formularios (si no la tocaste), los avisos y,
+  // si empezó un mes nuevo, el mes visible. Antes los gastos nuevos quedaban con la fecha en que abriste la app.
+  let knownToday = getTodayLocal();
+  function checkDayChange() {
+    if (document.visibilityState !== 'visible') return;
+    const today = getTodayLocal();
+    if (today === knownToday) return;
+    const previous = knownToday;
+    knownToday = today;
+    ['tx-date', 'extra-date'].forEach(id => { const el = document.getElementById(id); if (el && el.value === previous) el.value = today; });
+    if (today.slice(0, 7) !== previous.slice(0, 7) && currentMonth === previous.slice(0, 7)) {
+      currentMonth = today.slice(0, 7);
+      currentExtraMonth = currentMonth;
+      loadState();
+    } else renderAll();
+  }
+  setInterval(checkDayChange, 5 * 60 * 1000);
+  document.addEventListener('visibilitychange', checkDayChange);
+  window.addEventListener('focus', checkDayChange);
 
   // v102: se quitó el sistema de "ocultar sidebar" (botón + lógica) — no aportaba valor
   // y complicaba el layout sin necesidad real. El sidebar ahora es siempre visible en desktop.

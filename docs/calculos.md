@@ -23,9 +23,12 @@ Usan referencias **estables**, no el gasto parcial del mes:
 - **Puntaje de salud**: 50 base ± reglas de cobertura, margen, ahorros vs. deuda, endeudamiento y número de bolsillos (ver `healthScore`).
 
 ## Rendimientos de ahorros (tasa E.A.)
-- Anual bruto = ahorrado × tasa. Diario = anual ÷ 365.
-- Retención del 7 % sobre el TOTAL si el rendimiento diario supera 0,055 UVT (UVT 2026 = $ 52.374). Confirmar con tu contador.
-- Proyección: interés compuesto mensual con la tasa neta + aporte mensual (ingreso típico − gasto típico).
+- **Tasa**: la de cada bolsillo. Si ninguno tiene tasa propia, se usa la tasa general para todo menos el efectivo. Lo que no tiene tasa no rinde.
+- **Diario** = saldo × ((1 + E.A.)^(1/365) − 1). Dividir la E.A. entre 365 exageraba el rendimiento de cada día (cerca de 4 % de más con una tasa del 8 %).
+- **Retención** del 7 % sobre el TOTAL del día cuando llega a 0,055 UVT, revisada **por entidad** (los bolsillos del mismo banco se suman). Confirmar con tu contador.
+- **UVT por año** (`UVT` en `src/core/finance.ts`): 2026 = $ 52.374; 2027 = $ 55.673 (Resolución DIAN 000045 del 23 de diciembre de 2026). **Cada diciembre hay que agregar la del año siguiente**; si falta, se usa la más reciente.
+- **Neto** mensual y anual: interés compuesto diario ya descontada la retención.
+- **Proyección**: mes a mes, revisando otra vez el tope de retención (si el saldo crece y lo cruza, empieza a descontarse) + aporte mensual (ingreso típico − gasto típico).
 
 ## Reglas de datos
 - Un mes **pasado sin registros** vale 0 (no se rellena con ingresos recurrentes).
@@ -48,7 +51,7 @@ Usan referencias **estables**, no el gasto parcial del mes:
 - **Usado = saldo de la tarjeta.** Se descompone en *capital bloqueado por cuotas futuras* + *optimizable* (lo que sí puedes pagar para bajar la utilización). **Libre = cupo − saldo.**
 - El capital bloqueado **nunca se muestra mayor que el saldo**: la barra siempre suma como máximo el 100 % del cupo.
 - Si el capital que falta según el **calendario** de tus cuotas es **mayor que el saldo de la tarjeta**, NO es un error del saldo: es lo normal cuando adelantaste pagos a capital en tu banco. La app usa como verdad el saldo del banco; el calendario es solo una referencia. Se informa cuánto capital ya se adelantó (calendario − saldo).
-- **Interruptor por tarjeta "Mi banco me deja adelantar el pago de mis cuotas"** (`canPrepayInstallments`): si está activo, el capital de las cuotas futuras **no se considera bloqueado**; todo el saldo es optimizable y el pago recomendado antes del corte es `saldo − objetivo de utilización`. Si está apagado (por defecto), se asume que las cuotas futuras no se pueden pagar antes.
+- **Interruptor por tarjeta "Mi banco me deja adelantar el pago de mis cuotas"** (`canPrepayInstallments`): si está activo, el capital de las cuotas futuras **no se considera bloqueado**; todo el saldo es optimizable. Si está apagado (por defecto), se asume que las cuotas futuras no se pueden pagar antes.
 - "Por pagar" de cada compra = suma de sus cuotas pendientes (**incluye intereses**); "capital" = lo que falta de principal. Pueden diferir, y el "por pagar" puede ser mayor que el saldo sin que haya error.
 - Una compra cuyas cuotas ya pasaron todas está **terminada**: sale de la lista de activas ("Ya terminaste de pagar: …"), no bloquea cupo y su contador nunca pasa del total (antes "Cuota 5/4").
 
@@ -90,3 +93,35 @@ Usan referencias **estables**, no el gasto parcial del mes:
 - **Compras del mes de una tarjeta**: una compra en cuotas pesa **su cuota** (no el precio completo); un gasto compartido o prestado pesa **el total** (la tarjeta se cargó por todo, no solo por tu parte). El cashback suma el de esas compras.
 - **Barra de utilización**: ≤ 10 % verde, ≤ 30 % ámbar, más de 30 % rojo (antes todo lo que pasaba de 10 % era ámbar).
 - El mensaje de "utilización óptima" usa **tu objetivo** (antes decía siempre "3 %"). El logo VISA ya no se corta.
+
+## Cambios de la versión 3 (v120)
+
+### Pago recomendado antes del corte
+- `pago = menor entre (saldo − objetivo) y lo que sí se puede pagar`, y nunca menos que la cuota obligatoria del mes. `objetivo = cupo × % de utilización`.
+- Antes el objetivo se restaba solo a la parte optimizable: con cupo de 10 M, objetivo 3 %, saldo de 1 M y 200.000 en cuotas futuras, recomendaba 500.000 y quedabas en 5 %. Lo correcto son 700.000.
+- Si todo el saldo son cuotas futuras y supera el objetivo, dice "nada que adelantar" (antes: "utilización óptima").
+
+### Tarjetas y movimientos
+- **Tasa de la tarjeta**: siempre efectiva anual. El formulario de edición la pedía "mensual"; una tasa de 5 % o menos se interpreta como mensual y se convierte (2,1 % mensual → 28,32 % E.A.).
+- **Pago mayor al saldo**: se guarda cuánto se descontó de verdad (`payApplied`); al borrar o editar el pago vuelve solo eso.
+- **Cashback al editar**: el % se calcula sobre lo cargado a la tarjeta. Antes, editar un gasto compartido duplicaba el cashback y uno prestado lo dejaba en cero.
+- **Compra a cuotas compartida o prestada**: tu gasto mensual es tu parte (`amount`); la tarjeta carga la cuota completa (`installment.cardAmount`). Al borrar la compra se borran también las cuentas por cobrar.
+- **Editar una cuota**: descripción y categoría cambian en toda la compra; la fecha, solo en esa cuota. Monto, tarjeta y reparto no se editan por cuota.
+
+### Ingresos
+- Un mes sin ingresos vale 0 también en Resumen y en los PDF (antes sumaban el salario actual).
+- **Fin de mes automático**: un pago del día 26 en adelante cuenta para el mes siguiente, todos los meses igual.
+
+### Otros
+- **Importar extractos**: "45.000" son 45.000 (antes 45). Un abono entra como ingreso, no como gasto. Lo que ya estaba registrado llega desmarcado.
+- **Metas**: 100 % solo cuando se cumple. Una meta vinculada a un bolsillo avanza también en el Resumen (antes salía en 0 %).
+- **Perfil**: "Patrimonio neto" resta tarjetas y deudas, igual que Resumen.
+- **PDF anual**: cada mes con su nombre correcto (salían corridos uno) y sin meses futuros.
+- **Vencimientos y recordatorios**: si vence hoy, dice hoy; los días 29 a 31 caen en el último día del mes.
+
+## Sincronización entre equipos (`src/core/sync.ts`)
+- Se guarda primero en el equipo y después en la nube. `_rev` identifica cada versión guardada.
+- Si otro equipo guardó antes, se comparan la última versión común, la local y la de la nube, y quedan los cambios de ambos.
+- **Saldos** de bolsillos y tarjetas: se suman los movimientos de los dos lados (−20 y −30 → −50).
+- El mismo dato cambiado en los dos: manda el equipo que está guardando. Uno lo borró y el otro lo editó: se conserva la edición.
+- El salario que cada equipo crea al empezar el mes se reconoce por su plantilla y no se duplica.

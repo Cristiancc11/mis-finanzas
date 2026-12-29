@@ -68,6 +68,7 @@ emit(await min('app/theme.css', 'css'), 'theme.css', 'theme', 'css');
 // lazy-libs.js contiene rutas /vendor/... que hay que reescribir ANTES de calcular su hash
 emit(rewrite(await min('app/lazy-libs.js', 'js')), 'lazy-libs.js', 'lazy-libs', 'js');
 emit(await min('app/ui-polish.js', 'js'), 'ui-polish.js', 'ui-polish', 'js');
+emit(await min('app/pwa.js', 'js'), 'pwa.js', 'pwa', 'js');
 // Núcleo de cálculos (src/core): se carga antes que app.js y queda como window.FPCore
 const coreBundle = await esbuild({
   entryPoints: [path.join(ROOT, 'src/core/global.ts')], bundle: true, write: false, minify: true,
@@ -89,7 +90,7 @@ for (const f of ['index.html', 'contacto.html', 'privacidad.html', 'terminos.htm
   let html = read(path.join(ROOT, f)).toString('utf8');
   if (f === 'app/index.html') html = scaleFonts(html);
   html = rewrite(html)
-    .replace(/(href|src)="(styles\.css|theme\.css|app\.js|lazy-libs\.js|ui-polish\.js|islands\.js|core\.js)"/g, (m, attr, name) => `${attr}="${logical[name]}"`);
+    .replace(/(href|src)="(styles\.css|theme\.css|app\.js|lazy-libs\.js|ui-polish\.js|pwa\.js|islands\.js|core\.js)"/g, (m, attr, name) => `${attr}="${logical[name]}"`);
   mkdir(path.dirname(path.join(DIST, f)));
   fs.writeFileSync(path.join(DIST, f), html);
 }
@@ -99,7 +100,25 @@ fs.cpSync(path.join(ROOT, 'assets'), path.join(DIST, 'assets'), { recursive: tru
 if (fs.existsSync(path.join(ROOT, 'CNAME'))) fs.copyFileSync(path.join(ROOT, 'CNAME'), path.join(DIST, 'CNAME'));
 if (fs.existsSync(path.join(ROOT, 'public'))) fs.cpSync(path.join(ROOT, 'public'), DIST, { recursive: true });
 
-// 5) Verificaciones: todo archivo referenciado existe y no quedó ninguna ruta lógica sin reescribir
+// 5) Service worker: la lista de archivos de esta versión sale del propio HTML de la app, así nunca se olvida uno
+const appHtml = fs.readFileSync(path.join(DIST, 'app/index.html'), 'utf8');
+const css = fs.readFileSync(path.join(DIST, logical['theme.css']), 'utf8') + fs.readFileSync(path.join(DIST, logical['styles.css']), 'utf8');
+const shell = [...new Set([
+  ...[...appHtml.matchAll(/(?:href|src)="(\/(?:_assets|assets)\/[^"#?]+)"/g)].map((m) => m[1]),
+  ...[...css.matchAll(/url\(["']?(\/assets\/[^"')]+)/g)].map((m) => m[1]).filter((f) => !f.includes('latin-ext')),
+  '/manifest.webmanifest',
+])];
+const lazy = Object.values(logical).filter((f) => !shell.includes(f));
+const version = hash(Buffer.concat([Buffer.from(appHtml), ...shell.map((f) => fs.readFileSync(path.join(DIST, f)))]));
+const sw = read(path.join(ROOT, 'app/sw.js')).toString('utf8')
+  .replace("'fp-app-__VERSION__'", `'fp-app-${version}'`).replace("'__APP_JS__'", `'${logical['app.js']}'`)
+  .replace('= __SHELL__', `= ${JSON.stringify(shell)}`).replace('__LAZY__', JSON.stringify(lazy));
+if (/= __|'__/.test(sw)) { console.error('✗ sw.js quedó con marcadores sin reemplazar'); process.exit(1); }
+fs.writeFileSync(path.join(DIST, 'sw.js'), (await transform(sw, { loader: 'js', minify: true, target: 'es2020' })).code);
+const shellBytes = shell.reduce((n, f) => n + zlib.gzipSync(fs.readFileSync(path.join(DIST, f))).length, 0);
+console.log(`Service worker ${version}: ${shell.length} archivos sin conexión (${(shellBytes / 1024).toFixed(0)} KB gzip)`);
+
+// 6) Verificaciones: todo archivo referenciado existe y no quedó ninguna ruta lógica sin reescribir
 let errors = 0;
 const walk = (d) => fs.readdirSync(d, { withFileTypes: true }).flatMap(e => e.isDirectory() ? walk(path.join(d, e.name)) : [path.join(d, e.name)]);
 for (const f of walk(DIST).filter(p => /\.(html|js)$/.test(p) && !p.includes(`${path.sep}vendor${path.sep}`) && !path.basename(p).startsWith('pdf') && !/xlsx|jspdf|chart|supabase/.test(path.basename(p)))) {
@@ -113,6 +132,8 @@ for (const f of walk(DIST).filter(p => /\.(html|js)$/.test(p) && !p.includes(`${
     }
   }
 }
+const manifest = JSON.parse(fs.readFileSync(path.join(DIST, 'manifest.webmanifest'), 'utf8'));
+for (const { src } of [...manifest.icons, ...manifest.screenshots]) if (!fs.existsSync(path.join(DIST, src))) { console.error(`✗ manifest.webmanifest referencia ${src} que no existe`); errors++; }
 // Los handlers onclick="fn(" dependen de funciones globales: comprobar que siguen existiendo tras minificar
 const appSrc = read(path.join(ROOT, 'app/app.js')).toString('utf8') + read(path.join(ROOT, 'app/index.html')).toString('utf8');
 const appOut = fs.readFileSync(path.join(DIST, logical['app.js']), 'utf8');
@@ -127,7 +148,7 @@ for (const n of handlerNames) {
 console.log(`Handlers inline revisados: ${handlerNames.size}${missing.length ? ' — SIN DECLARAR: ' + missing.join(', ') : ' — todos presentes ✓'}`);
 if (missing.length) errors++;
 
-// 6) Reporte de tamaños
+// 7) Reporte de tamaños
 console.log('\nArchivo'.padEnd(46) + 'crudo'.padStart(10) + 'gzip'.padStart(10));
 for (const r of report) console.log(r.file.padEnd(45) + `${(r.raw / 1024).toFixed(0)} KB`.padStart(10) + `${(r.gz / 1024).toFixed(0)} KB`.padStart(10));
 if (errors) { console.error(`\n✗ Build con ${errors} error(es)`); process.exit(1); }
