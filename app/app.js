@@ -3443,8 +3443,9 @@ function showNotificationsPanel() {
   });
 
   document.body.appendChild(panel);
-  // En el celular estos avisos tapan el encabezado y el menú: se cierran solos (la misma información queda en el Resumen)
-  if (window.matchMedia('(max-width: 768px)').matches) setTimeout(() => panel.remove(), 7000);
+  // Estos avisos tapan el menú en el celular y en ventanas angostas del PC: se cierran solos y al cambiar de sección (la misma información queda en el Resumen)
+  setTimeout(() => panel.remove(), window.matchMedia('(max-width: 768px)').matches ? 7000 : 12000);
+  document.querySelectorAll('.fin-tab').forEach(t => t.addEventListener('click', () => panel.remove(), { once: true }));
 
   // Auto-marcar como mostradas
   const todayKey = getTodayLocal();
