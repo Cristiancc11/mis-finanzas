@@ -1,4 +1,5 @@
-import { pct, type Snapshot } from './fp';
+import { goalProgress } from '../core/finance';
+import type { Snapshot } from './fp';
 
 declare global { interface Window { navigateTab?: (tab: string) => void } }
 
@@ -16,14 +17,14 @@ export function GoalsList({ snap }: { snap: Snapshot }) {
       ) : (
         <ul className="fp-goals">
           {goals.slice(0, 5).map((g) => {
-            const p = Math.min(100, pct(g.current, g.target));
+            const p = goalProgress(g.current, g.target).pct;
             return (
               <li key={g.id}>
                 <div className="fp-cat-top">
                   <span className="fp-cat-name">{g.name}</span>
-                  <strong>{p.toFixed(0)} %</strong>
+                  <strong>{p} %</strong>
                 </div>
-                <div className="fp-track" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(p)} aria-label={`Meta ${g.name}`}>
+                <div className="fp-track" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={p} aria-label={`Meta ${g.name}`}>
                   <div className="fp-fill fp-ok" style={{ width: `${p}%` }} />
                 </div>
                 <span className="fp-cat-of">{snap.fmt(g.current)} de {snap.fmt(g.target)}</span>

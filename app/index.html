@@ -3,16 +3,16 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, viewport-fit=cover">
-<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
-<meta http-equiv="Pragma" content="no-cache">
-<meta http-equiv="Expires" content="0">
 
 <!-- SEO y compartir -->
 <title>FinanzasPro · Tu dashboard financiero personal</title>
 <meta name="description" content="Toma el control de tus finanzas: bolsillos, presupuesto, tarjetas de crédito, metas de ahorro y reportes mensuales en PDF. Todo personalizable.">
 <meta name="theme-color" content="#24435A">
+<!-- App instalable -->
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="FinanzasPro">
 
 <!-- Open Graph (para WhatsApp, Facebook, etc.) -->
@@ -86,7 +86,7 @@
 
     <div style="margin-bottom: 16px;">
       <label style="display: block; font-size: 12px; color: var(--text-secondary); margin-bottom: 6px;">Contraseña</label>
-      <input type="password" id="auth-password" placeholder="Mínimo 6 caracteres" autocomplete="current-password" enterkeyhint="go" style="width: 100%; padding: 10px 14px; height: 42px; font-size: 14px;" />
+      <input type="password" id="auth-password" placeholder="Tu contraseña" autocomplete="current-password" enterkeyhint="go" style="width: 100%; padding: 10px 14px; height: 42px; font-size: 14px;" />
     </div>
 
     <button id="auth-submit" onclick="handleAuth()" style="width: 100%; padding: 14px; background: linear-gradient(135deg, var(--accent-from), var(--accent-to)); color: white; border: none; border-radius: 10px; font-weight: 600; font-size: 14px; cursor: pointer; box-shadow: 0 4px 14px rgba(0,0,0,0.25);">Iniciar sesión</button>
@@ -111,6 +111,10 @@
 
     <div id="forgot-password-link" style="text-align: center; margin-top: 14px;">
       <button onclick="handleForgotPassword()" style="background: transparent; border: none; color: var(--info-text); font-size: 13px; cursor: pointer; padding: 4px 8px; text-decoration: underline; font-weight: 500;">¿Olvidaste tu contraseña?</button>
+    </div>
+
+    <div data-fp-install hidden style="text-align: center; margin-top: 4px;">
+      <button type="button" style="background: transparent; border: none; color: var(--info-text); font-size: 13px; cursor: pointer; padding: 10px 8px; font-weight: 600;">📲 Instalar como app</button>
     </div>
 
     <!-- Banner de privacidad y seguridad -->
@@ -823,6 +827,10 @@
           <span class="side-menu-action-icon">📤</span>
           <span class="side-menu-action-label">Importar</span>
         </button>
+        <button type="button" class="side-menu-action" data-fp-install hidden title="Instalar como app">
+          <span class="side-menu-action-icon">📲</span>
+          <span class="side-menu-action-label">Instalar app</span>
+        </button>
       </div>
     </div>
 
@@ -831,7 +839,7 @@
         <span class="side-menu-logout-ico"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m16 17 5-5-5-5" /><path d="M21 12H9" /><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" /></svg></span>
         <span>Cerrar sesión</span>
       </button>
-      <p class="side-menu-version">v1.0 · Mayo 2026</p>
+      <p class="side-menu-version">v3.0 · Enero 2027</p>
     </div>
   </aside>
 
@@ -864,6 +872,10 @@
 
   <!-- v66: Bloque de cuenta + cerrar sesión, siempre visible al fondo del sidebar -->
   <div class="sidebar-account">
+    <button type="button" class="sidebar-logout-btn sidebar-install-btn" data-fp-install hidden>
+      <span class="sidebar-logout-icon"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12" /><path d="m7 10 5 5 5-5" /><path d="M5 21h14" /></svg></span>
+      <span class="sidebar-logout-text">Instalar app</span>
+    </button>
     <button onclick="handleLogout()" class="sidebar-logout-btn" title="Cerrar sesión">
       <span class="sidebar-logout-icon"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m16 17 5-5-5-5" /><path d="M21 12H9" /><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" /></svg></span>
       <span class="sidebar-logout-text">Cerrar sesión</span>
@@ -886,6 +898,14 @@
 
     <!-- v55: BANNER DE ALERTAS DE RECORDATORIOS PRÓXIMOS -->
     <div id="reminder-alerts-container"></div>
+
+    <!-- Invitación a instalar la app (la muestra app/pwa.js solo si el equipo puede instalarla y no lo ha hecho) -->
+    <div id="install-card" class="install-card" hidden>
+      <img src="/assets/img/app-192.png" alt="" width="44" height="44" loading="lazy">
+      <div class="install-card-text"><strong>Instala FinanzasPro</strong><span>Ábrela como una app, sin buscarla en el navegador. También funciona sin conexión.</span></div>
+      <button type="button" class="install-card-btn" data-fp-install-now>Instalar</button>
+      <button type="button" class="install-card-close" data-fp-install-dismiss aria-label="No mostrar más">×</button>
+    </div>
 
     <!-- ONBOARDING CHECKLIST (solo se muestra para usuarios nuevos) -->
     <div id="onboarding-checklist" class="onboarding-checklist" style="display: none;">
@@ -2313,6 +2333,7 @@
 
 <script src="core.js" defer></script>
 <script src="lazy-libs.js" defer></script>
+<script src="pwa.js" defer></script>
 <script src="app.js" defer></script>
 <script src="ui-polish.js" defer></script>
 <script src="islands.js" defer></script>

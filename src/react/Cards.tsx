@@ -1,9 +1,9 @@
 import { useState } from 'react';
-import { cardInsightKind, cardsOverview, urgencyTone, type CoreState } from '../core/finance';
+import { cardInsightKind, cardsOverview, monthKey, urgencyTone, type CoreState } from '../core/finance';
 import { defaultFmt, useFP } from './fp';
 
 interface Debt { id: number | string; name: string; balance?: number; payment?: number; cutoffDay?: number }
-interface Cutoff { daysLeft: number; dateStr: string; needsPayment: boolean; recommendedPayment: number; canReachTarget: boolean; recommendedUtilization: number }
+interface Cutoff { lockedAboveTarget?: boolean; daysLeft: number; dateStr: string; needsPayment: boolean; recommendedPayment: number; canReachTarget: boolean; recommendedUtilization: number }
 type St = CoreState & { debts?: Debt[]; targetUtilization?: number };
 declare global { interface Window { setTargetUtilization?: (value: string | number) => void } }
 
@@ -11,7 +11,7 @@ const live = (): St => ((window.FP && window.FP.getState && window.FP.getState()
 const fmtF = () => (window.FP && window.FP.fmt) || defaultFmt;
 const debtsOf = (s: St) => (s.debts || []) as unknown as Debt[];
 const cutoffOf = (d: Debt): Cutoff | null => { try { return ((window.FP?.getCutoffStatus?.(d)) as Cutoff) || null; } catch { return null; } };
-const month = () => (window.FP && window.FP.getMonth && window.FP.getMonth()) || new Date().toISOString().slice(0, 7);
+const month = () => (window.FP && window.FP.getMonth && window.FP.getMonth()) || monthKey(new Date());
 
 /** Cupo total, saldo, utilización general y cashback del mes. */
 export function CardsOverview() {
@@ -98,7 +98,7 @@ export function UpcomingPayments() {
             <div className="fp-up-main">
               <div className="fp-up-name">{d.name}</div>
               <div className="fp-up-note">
-                {info.needsPayment ? <>{'Paga '}<strong className="fp-up-pay">{fmt(info.recommendedPayment)}</strong>{info.canReachTarget ? ' para utilización óptima' : ` para bajar al mínimo posible (${info.recommendedUtilization.toFixed(1)}%)`}</> : '✅ Utilización óptima, sin pago anticipado necesario'}
+                {info.needsPayment ? <>{'Paga '}<strong className="fp-up-pay">{fmt(info.recommendedPayment)}</strong>{info.canReachTarget ? ' para utilización óptima' : ` para bajar al mínimo posible (${info.recommendedUtilization.toFixed(1)}%)`}</> : info.lockedAboveTarget ? '🔒 Tu saldo son cuotas futuras: nada que adelantar' : '✅ Utilización óptima, sin pago anticipado necesario'}
               </div>
             </div>
             <div className="fp-up-when"><div className="fp-up-days">{info.daysLeft <= 0 ? 'HOY' : `${info.daysLeft}d`}</div><div className="fp-up-date">{info.dateStr}</div></div>

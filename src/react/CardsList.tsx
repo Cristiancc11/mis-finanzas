@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react';
-import { cardMonthStats, cupoBreakdown, prepaidCapital, utilBarTone, type CoreState, type TxLike } from '../core/finance';
+import { cardMonthStats, cupoBreakdown, monthKey, prepaidCapital, txCardImpact, utilBarTone, type CoreState, type TxLike } from '../core/finance';
 import { defaultFmt, useFP, type Category } from './fp';
 
 interface DebtX { id: number | string; name?: string; balance?: number; payment?: number; cutoffDay?: number | string; bank?: string; brand?: string; lastDigits?: string; canPrepayInstallments?: boolean }
@@ -7,7 +7,7 @@ interface InstGroup { desc: string; currentIndex: number; totalCuotas: number; p
 interface InstInfo { hasInstallments: boolean; groups?: InstGroup[]; finished?: { desc: string }[]; outstandingNowTotal: number }
 interface Cutoff {
   icon?: string; text?: string; daysLeft: number; dateStr: string; needsPayment: boolean; paymentNeeded: number; targetMaxBalance: number; targetUtilization: number;
-  canReachTarget: boolean; minPossibleUtilization: number; futureInstallments: number; futureInstallmentsRaw: number; optimizableBalance: number; currentMonthInstallmentSum: number; installmentInfo?: InstInfo;
+  canReachTarget: boolean; lockedAboveTarget?: boolean; minPossibleUtilization: number; futureInstallments: number; futureInstallmentsRaw: number; optimizableBalance: number; currentMonthInstallmentSum: number; installmentInfo?: InstInfo;
 }
 type St = CoreState & { debts?: DebtX[] };
 declare global {
@@ -20,7 +20,7 @@ declare global {
 }
 const live = (): St => ((window.FP && window.FP.getState && window.FP.getState()) || {}) as unknown as St;
 const fmtF = () => (window.FP && window.FP.fmt) || defaultFmt;
-const month = () => (window.FP && window.FP.getMonth && window.FP.getMonth()) || new Date().toISOString().slice(0, 7);
+const month = () => (window.FP && window.FP.getMonth && window.FP.getMonth()) || monthKey(new Date());
 const cutoffOf = (d: DebtX): Cutoff | null => { try { return ((window.FP?.getCutoffStatus?.(d as never)) as Cutoff) || null; } catch { return null; } };
 const digits = (d: DebtX) => d.lastDigits || (d.id ? String(d.id).slice(-4) : '0000');
 const num = (v: unknown) => Number(v) || 0;
@@ -101,7 +101,7 @@ function CardDetail({ d }: { d: DebtX }) {
       </div>
     );
   } else if (co && !co.needsPayment && co.daysLeft <= 10) {
-    alert = <div className="fp-alert fp-alert-ok"><strong>✅ Utilización óptima:</strong>{` Tu saldo de ${fmt(balance)} (${u}%) está debajo del ${co.targetUtilization}% objetivo. No necesitas pago anticipado.`}</div>;   {/* antes decía siempre "3 %" aunque hubieras elegido otro objetivo */}
+    alert = co.lockedAboveTarget ? <div className="fp-alert fp-alert-info"><strong>🔒 Nada que adelantar:</strong>{` tu saldo de ${fmt(balance)} (${u}%) son cuotas futuras. Bajará solo a medida que las pagues.`}</div> : <div className="fp-alert fp-alert-ok"><strong>✅ Utilización óptima:</strong>{` Tu saldo de ${fmt(balance)} (${u}%) está debajo del ${co.targetUtilization}% objetivo. No necesitas pago anticipado.`}</div>;   {/* antes decía siempre "3 %" aunque hubieras elegido otro objetivo */}
   }
 
   // ----- cuotas activas y desglose del cupo -----
@@ -178,7 +178,7 @@ function CardDetail({ d }: { d: DebtX }) {
                   return (
                     <div className="fp-tx-item" key={i}>
                       <div className="fp-tx-main"><div className="fp-tx-desc">{`${c ? c.icon : '📋'} ${t.desc || 'Gasto'}`}</div><div className="fp-tx-meta">{`${ds}${il}`}</div></div>
-                      <div className="fp-tx-amt"><div>{fmt(num(t.amount))}</div>{cb > 0 && <div className="fp-tx-cb">{`+${fmt(cb)} cashback`}</div>}</div>
+                      <div className="fp-tx-amt"><div>{fmt(txCardImpact(t))}</div>{cb > 0 && <div className="fp-tx-cb">{`+${fmt(cb)} cashback`}</div>}</div>
                     </div>
                   );
                 })}

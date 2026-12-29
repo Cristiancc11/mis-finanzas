@@ -133,33 +133,126 @@ test('splitEqual: las partes suman EXACTAMENTE el total', () => {
   }
 });
 
-test('returnsProjection: valores conocidos (coinciden con lo que mostraba la app)', () => {
-  const r = f.returnsProjection(11900000, 8.2, 0)!;
+test('rendimientos: la tasa E.A. se convierte a diaria con interés compuesto (no dividiendo entre 365)', () => {
+  const r = f.savingsReturns([{ principal: 11900000, rate: 8.2 }], 0, 52374)!;
   near(r.annualGross, 975800);                                     // 11,9 M × 8,2 %
-  near(r.dailyGross, 2673.42, 0.01);
-  assert.equal(r.withholding, false);                              // 2.673 < 0,055 UVT (2.880,57)
-  near(r.project(12), 11900000 * 1.082, 0.5);                      // en 1 año: $ 12.875.800
-  near(r.project(60), 11900000 * Math.pow(1.082, 5), 0.5);         // en 5 años: $ 17.647.503
-  near(r.monthlyGross, 11900000 * (Math.pow(1.082, 1 / 12) - 1), 0.01);
+  near(r.dailyGross, 11900000 * (Math.pow(1.082, 1 / 365) - 1));   // 2.569,6 (antes 2.673,4)
+  assert.ok(r.dailyGross < 2570 && r.dailyGross > 2569);
+  assert.equal(r.withholding, false);
+  near(r.annualNet, r.annualGross, 0.01);                          // sin retención, 365 días compuestos = la E.A. exacta
+  near(r.project(12), 11900000 * 1.082, 0.5);
+  const free = f.savingsReturns([{ principal: 11900000, rate: 8.2 }], 0, 1e9)!;   // sin tope de retención
+  near(free.project(60), 11900000 * Math.pow(1.082, 5), 0.5);
+  assert.ok(r.project(60) < free.project(60));                     // con el tope real, al crecer el saldo empieza a retener
 });
 
-test('returnsProjection: con aportes mensuales coincide con la fórmula de anualidad', () => {
-  const p = 5000000, c = 400000;
-  const r = f.returnsProjection(p, 9, c)!;
-  const eM = Math.pow(1 + r.netAnnualRate, 1 / 12) - 1;
-  for (const n of [1, 12, 60, 120]) {
-    const expected = p * Math.pow(1 + eM, n) + c * (Math.pow(1 + eM, n) - 1) / eM;
-    near(r.project(n), expected, 0.5);
+test('rendimientos: retención del 7 % sobre el TOTAL del día desde 0,055 UVT, y el tope cambia con la UVT del año', () => {
+  const r = f.savingsReturns([{ principal: 100000000, rate: 8.2 }], 0, 52374)!;
+  assert.equal(r.withholding, true);
+  near(r.dailyNet, r.dailyGross * 0.93);
+  assert.ok(r.annualNet < r.annualGross && r.annualTax > 0.07 * r.annualGross * 0.95 && r.annualTax < 0.08 * r.annualGross);
+  assert.equal(f.uvtFor(2026), 52374); assert.equal(f.uvtFor(2027), 55673); assert.equal(f.uvtFor(2031), 55673); assert.equal(f.uvtFor(2020), 49799);
+  const g = [{ principal: 14000000, rate: 8.2 }];                  // 3.023 al día: retiene en 2026 (tope 2.880,6) y no en 2027 (3.062,0)
+  assert.equal(f.savingsReturns(g, 0, f.uvtFor(2026))!.withholding, true);
+  assert.equal(f.savingsReturns(g, 0, f.uvtFor(2027))!.withholding, false);
+  assert.equal(f.savingsReturns([], 500), null);
+});
+
+test('rendimientos: aportes mensuales = fórmula de anualidad, y la retención entra cuando el saldo cruza el tope', () => {
+  const r = f.savingsReturns([{ principal: 5000000, rate: 9 }], 250000, 1e9)!;   // UVT enorme: nunca hay retención
+  const m = Math.pow(1.09, 1 / 12) - 1;
+  for (const n of [1, 12, 60]) near(r.project(n, 400000), 250000 + 5000000 * Math.pow(1 + m, n) + 400000 * (Math.pow(1 + m, n) - 1) / m, 1);
+  const real = f.savingsReturns([{ principal: 5000000, rate: 9 }], 0, 52374)!;
+  assert.equal(real.withholding, false);                                            // hoy no…
+  assert.ok(real.project(120, 400000) < r.project(120, 400000) - 250000 - 100000);  // …pero en 10 años sí, y se nota
+});
+
+test('savingsGroups: tasa propia de cada bolsillo, por entidad; el efectivo no rinde', () => {
+  const pockets = [{ amount: 1000000, rate: 9, bank: 'lulo' }, { amount: 3000000, rate: 9, bank: 'lulo' }, { amount: 2000000, rate: 0, bank: 'nequi' }, { amount: 500000, isCash: true, rate: 5 }];
+  const own = f.savingsGroups(pockets, 12);
+  assert.equal(own.ownRates, true); assert.equal(own.groups.length, 1); assert.equal(own.idle, 2500000);
+  assert.equal(own.groups[0].principal, 4000000); near(own.groups[0].rate, 9, 1e-6);
+  const general = f.savingsGroups([{ amount: 1000, bank: 'nu' }, { amount: 500, isCash: true }], 10);
+  assert.equal(general.ownRates, false); assert.equal(general.idle, 500); near(general.groups[0].rate, 10, 1e-6);
+  assert.deepEqual(f.savingsGroups([{ amount: 1000 }], 0).groups, []);
+});
+
+test('parseMoney: montos de extractos colombianos', () => {
+  const cases: [unknown, number | null][] = [['45.000', 45000], ['$ 45.000', 45000], ['1.234.567', 1234567], ['1.234,56', 1234.56], ['1,234.56', 1234.56], ['1,234,567', 1234567], ['368,000.00', 368000],
+    ['-45.000', -45000], ['45.000-', -45000], ['(45.000)', -45000], ['−12.500,00', -12500], ['12.5', 12.5], ['12,50', 12.5], ['1500', 1500], ['0.125', 0.125], ['COP 9.900', 9900], [45000.5, 45000.5], ['', null], ['abc', null], [null, null]];
+  for (const [i, o] of cases) assert.equal(f.parseMoney(i), o, JSON.stringify(i));
+});
+
+test('cutoffPayment: el pago recomendado deja el saldo TOTAL en el objetivo, también con cuotas', () => {
+  const base = { limit: 10000000, targetPct: 3 };
+  const plain = f.cutoffPayment({ ...base, balance: 1000000 });
+  assert.equal(plain.payment, 700000); near(plain.resultUtilization, 3);
+  const inst = f.cutoffPayment({ ...base, balance: 1000000, lockedRaw: 200000 });   // antes: 500.000 → quedaba en 5 %
+  assert.equal(inst.payment, 700000); assert.equal(inst.canReachTarget, true); near(inst.resultUtilization, 3);
+  const stuck = f.cutoffPayment({ ...base, balance: 4500000, lockedRaw: 4000000 }); // cuotas por encima del objetivo: pagar todo lo pagable
+  assert.equal(stuck.payment, 500000); assert.equal(stuck.canReachTarget, false); near(stuck.resultUtilization, 40);
+  assert.equal(f.cutoffPayment({ ...base, balance: 4500000, lockedRaw: 4000000, canPrepay: true }).payment, 4200000);
+  assert.equal(f.cutoffPayment({ ...base, balance: 300000 }).needsPayment, false);
+  assert.equal(f.cutoffPayment({ ...base, balance: 4000000, lockedRaw: 5000000 }).needsPayment, false);   // todo bloqueado: nada que pagar
+  assert.equal(f.cutoffPayment({ balance: 500, limit: 0, targetPct: 3 }).needsPayment, false);
+  assert.equal(f.cutoffPayment({ ...base, balance: 350000, monthInstallments: 120000 }).payment, 120000);
+  for (let b = 0; b <= 9000000; b += 370000) for (let l = 0; l <= b; l += 510000) {
+    const c = f.cutoffPayment({ ...base, balance: b, lockedRaw: l });
+    assert.ok(c.payment >= 0 && c.payment <= c.optimizable + 1e-6);
+    if (c.needsPayment && c.canReachTarget) near(c.resultUtilization, 3, 1e-6);
   }
 });
 
-test('returnsProjection: retención del 7 % sobre el TOTAL cuando se supera el umbral', () => {
-  const r = f.returnsProjection(100000000, 8.2, 0)!;
-  assert.equal(r.withholding, true);                               // 22.465/día > 2.880,57
-  near(r.annualTax, 574000);                                       // 8,2 M × 7 %
-  near(r.annualNet, 8200000 - 574000);
-  assert.equal(f.returnsProjection(0, 8, 0), null);
-  assert.equal(f.returnsProjection(1000, 0, 0), null);
+test('deshacer un pago de tarjeta devuelve solo lo que se descontó', () => {
+  assert.equal(f.balanceAfterPaymentUndo(0, { amount: 500000, payApplied: 300000 }), 300000);
+  assert.equal(f.balanceAfterPaymentUndo(100000, { amount: 50000 }), 150000);
+  assert.equal(f.balanceAfterPaymentUndo(0, { amount: 500000, payApplied: 0 }), 0);
+});
+
+test('cashbackPercentOf: sobre lo cargado a la tarjeta, no sobre tu parte', () => {
+  assert.equal(f.cashbackPercentOf({ amount: 100000, cashback: 1000 }), 1);
+  assert.equal(f.cashbackPercentOf({ amount: 50000, totalAmount: 100000, isShared: true, cashback: 1000 }), 1);   // antes 2
+  assert.equal(f.cashbackPercentOf({ amount: 0, totalAmount: 100000, isLent: true, cashback: 1000 }), 1);         // antes 0
+  assert.equal(f.cashbackPercentOf({ amount: 0, cashback: 0 }), 0);
+});
+
+test('tasa de tarjeta: lo escrito como mensual se pasa a efectiva anual', () => {
+  near(f.cardRateToAnnual(2.1), 28.32); assert.equal(f.cardRateToAnnual(26), 26); assert.equal(f.cardRateToAnnual(0), 0);
+  const st = { debts: [{ id: 1, rate: 2.1 }, { id: 2, rate: 27 }] } as f.CoreState;
+  assert.equal(f.sanitizeState(st).fixes, 1); near(st.debts![0].rate as number, 28.32); assert.equal(f.sanitizeState(st).fixes, 0);
+});
+
+test('compra a cuotas compartida: tu gasto es tu parte, la tarjeta carga la cuota completa', () => {
+  const ins = { groupId: 9, total: 2, originalTotal: 200000, cuotaAmount: 100000, cardAmount: 100000 };
+  const st: f.CoreState = { transactions: { '2026-11': [{ amount: 50000, cardId: 7, date: '2026-11-03', category: 'x', installment: ins }], '2026-12': [{ amount: 50000, cardId: 7, date: '2026-12-03', category: 'x', installment: ins }] } };
+  assert.equal(f.monthExpense(st, '2026-11'), 50000);
+  const ci = f.cardInstallments(st, 7, NOW);
+  assert.equal(ci.currentMonthInstallmentSum, 100000); assert.equal(ci.blockedByInstallments, 200000);
+  assert.equal(f.txCardImpact(st.transactions!['2026-11'][0]), 100000);
+  assert.equal(f.txCardImpact({ amount: 0, installment: ins, cardId: 7 }), 100000);   // prestada: 0 para ti, 100.000 en la tarjeta
+});
+
+test('mes contable: un pago el 26 entra una sola vez cada mes, también en febrero', () => {
+  for (const day of [1, 15, 25, 26, 27, 28, 30, 31]) {
+    const got = Array.from({ length: 12 }, (_, m) => f.accountingMonth(2027, m, day, 'auto'));
+    assert.equal(new Set(got).size, 12, `día ${day}: ${got}`);
+  }
+  assert.equal(f.accountingMonth(2026, 11, 28, 'auto'), '2027-01'); assert.equal(f.accountingMonth(2026, 11, 28, 'same'), '2026-12'); assert.equal(f.accountingMonth(2026, 11, 5, 'next'), '2027-01');
+});
+
+test('recordatorios: día 31, vence hoy, empieza en el futuro y 29 de febrero', () => {
+  const at = (r: object, d: Date) => { const n = f.nextReminder(r, d); return n && [f.dayKey(n.date), n.daysUntil]; };
+  assert.deepEqual(at({ date: '2026-01-31', recurring: 'monthly' }, new Date(2026, 3, 10, 9)), ['2026-04-30', 20]);
+  assert.deepEqual(at({ date: '2026-01-10', recurring: 'monthly' }, new Date(2026, 3, 10, 22)), ['2026-04-10', 0]);
+  assert.deepEqual(at({ date: '2026-06-10', recurring: 'monthly' }, new Date(2026, 3, 1)), ['2026-06-10', 70]);
+  assert.deepEqual(at({ date: '2024-02-29', recurring: 'yearly' }, new Date(2027, 1, 20)), ['2027-02-28', 8]);
+  assert.equal(at({ date: '2026-01-10', recurring: 'once' }, NOW), null); assert.equal(f.nextReminder({}, NOW), null);
+});
+
+test('meta: no dice 100 % hasta que de verdad se cumple', () => {
+  assert.deepEqual(f.goalProgress(996000, 1000000), { pct: 99, remaining: 4000, done: false });
+  assert.deepEqual(f.goalProgress(1000000, 1000000), { pct: 100, remaining: 0, done: true });
+  assert.equal(f.goalProgress(500, 0).pct, 0); assert.equal(f.goalProgress(-5, 100).pct, 0);
 });
 
 test('budgetForNewMonth: copia el último presupuesto con valores; ignora meses en cero', () => {
@@ -612,4 +705,10 @@ test('tarjetas: estadísticas del mes de una tarjeta (impacto real, cashback y o
   assert.deepEqual(f.cardMonthStats(state, 999, '2026-11'), { txCount: 0, totalSpent: 0, totalCashback: 0, transactions: [] });
   assert.equal(f.cardMonthStats(state, 301, '2026-12').txCount, 0);
   assert.deepEqual([0, 10, 10.1, 30, 30.1, 95].map(f.utilBarTone), ['success', 'success', 'warning', 'warning', 'danger', 'danger']);
+});
+
+test('netWorth: bolsillos menos tarjetas menos lo que falta de cada deuda personal', () => {
+  const st = { pockets: [{ amount: 1000 }, { amount: -100 }], debts: [{ balance: 300 }], myDebts: [{ totalAmount: 500, payments: [{ amount: 200 }] }, { totalAmount: 900, paid: true }] };
+  assert.equal(f.netWorth(st), 300);
+  assert.equal(f.netWorth({}), 0);
 });

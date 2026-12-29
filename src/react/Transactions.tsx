@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { countActiveFilters, emptyFilters, filterStats, pageNumbers, paginate, selectTransactions, type CoreState, type TxFilters, type TxLike } from '../core/finance';
+import { countActiveFilters, emptyFilters, filterStats, monthKey, pageNumbers, paginate, selectTransactions, type CoreState, type TxFilters, type TxLike } from '../core/finance';
 import { defaultFmt, type Category } from './fp';
 
 interface Inst { current: number; total: number; hasInterest?: boolean; originalTotal?: number; interestRate?: number }
@@ -28,7 +28,7 @@ const METHOD_CHIP: Record<string, string> = { tarjeta: 'Tarjeta', debito: 'Débi
 function readCtx() {
   const fp = window.FP || {};
   const state = ((fp.getState && fp.getState()) || {}) as unknown as CoreState & { debts?: Debt[]; pockets?: PocketX[] };
-  const month = (fp.getMonth && fp.getMonth()) || new Date().toISOString().slice(0, 7);
+  const month = (fp.getMonth && fp.getMonth()) || monthKey(new Date());
   const filters: TxFilters = { ...emptyFilters(), ...(window.txFilters || {}) };
   const selected = selectTransactions(state, month, filters) as unknown as TxFull[];
   const pg = paginate(selected, typeof window.txCurrentPage === 'number' ? window.txCurrentPage : 1);

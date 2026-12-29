@@ -2,10 +2,10 @@
 // y avisa con el evento "fp:change" cada vez que cambian los datos. Así React y el código viejo conviven mientras
 // se migra pantalla por pantalla.
 import { useEffect, useState } from 'react';
-import { budgetOverview, type BudgetOverview, type CoreState } from '../core/finance';
+import { budgetOverview, monthKey, type BudgetOverview, type CoreState } from '../core/finance';
 
 export interface Pocket { id: number | string; name: string; amount: number; icon?: string; isCash?: boolean }
-export interface Goal { id: number | string; name: string; target: number; current: number }
+export interface Goal { id: number | string; name: string; target: number; current: number; pocketId?: number | string | null }
 export interface Tx { id?: number | string; date?: string; desc?: string; amount: number | string; category: string; payCardId?: unknown }
 export interface Category { id: string; label: string; icon?: string }
 export interface FPState {
@@ -65,7 +65,7 @@ export function compact(n: number): string {
 export function readSnapshot(): Snapshot {
   const fp = window.FP || {};
   const state: FPState = (fp.getState && fp.getState()) || {};
-  const month = (fp.getMonth && fp.getMonth()) || new Date().toISOString().slice(0, 7);
+  const month = (fp.getMonth && fp.getMonth()) || monthKey(new Date());
   const months = window.getLastNMonths ? window.getLastNMonths(6) : [month];
   const isCard = fp.isCardPayment || ((t: Tx) => t.category === 'pago_tarjeta' || !!t.payCardId);
 
@@ -90,7 +90,8 @@ export function readSnapshot(): Snapshot {
   return {
     month,
     pockets: (state.pockets || []).filter((p) => num(p.amount) > 0),
-    goals: state.goals || [],
+    // Una meta vinculada a un bolsillo avanza con el saldo de ese bolsillo (antes el Resumen la mostraba siempre en 0 %)
+    goals: (state.goals || []).map((g) => { const p = g.pocketId ? (state.pockets || []).find((x) => x.id === g.pocketId) : null; return p ? { ...g, current: num(p.amount) } : g; }),
     series,
     categories: rows.filter((r) => r.spent > 0 || r.budget > 0).sort((a, b) => b.spent - a.spent || b.budget - a.budget),
     income,
