@@ -2007,6 +2007,7 @@ window.closeSideMenu = function() {
 };
 
 window.navigateTab = function(tabName) {
+  document.getElementById('notifications-panel')?.remove();
   // Cerrar drawer (con pequeño delay para animación visual)
   closeSideMenu();
 
@@ -3442,6 +3443,8 @@ function showNotificationsPanel() {
   });
 
   document.body.appendChild(panel);
+  // En el celular estos avisos tapan el encabezado y el menú: se cierran solos (la misma información queda en el Resumen)
+  if (window.matchMedia('(max-width: 768px)').matches) setTimeout(() => panel.remove(), 7000);
 
   // Auto-marcar como mostradas
   const todayKey = getTodayLocal();
