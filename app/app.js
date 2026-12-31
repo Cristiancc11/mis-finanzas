@@ -6392,8 +6392,10 @@ async function buildAnnualPDF(state, year) {
   function populateCards() {
     const sel = document.getElementById('tx-card');
     if (!sel) return;
+    const chosen = sel.value;
     sel.innerHTML = '<option value="">Selecciona tarjeta</option>' +
       state.debts.map(d => `<option value="${d.id}">${esc(d.name)}</option>`).join('');
+    if (state.debts.some(d => String(d.id) === chosen)) sel.value = chosen;
   }
 
   function populatePocketsSelector() {
@@ -6409,6 +6411,7 @@ async function buildAnnualPDF(state, year) {
     }
   }
 
+  let syncPaymentFields = null;   // muestra tarjeta o bolsillo según el método de pago elegido
   function setupPaymentMethodListener() {
     const methodSel = document.getElementById('tx-payment-method');
     const cardSel = document.getElementById('tx-card');
@@ -6418,6 +6421,9 @@ async function buildAnnualPDF(state, year) {
     const pocketRow = document.getElementById('tx-pocket-row');
     const pocketSel = document.getElementById('tx-pocket');
     if (!methodSel || !cardSel) return;
+    // Los eventos se conectan una sola vez (antes, otra vez en cada carga de datos); en las siguientes solo se pone al día lo que se ve
+    if (syncPaymentFields) { syncPaymentFields(); return; }
+    syncPaymentFields = updateUI;
 
     function updateUI() {
       const isCard = methodSel.value === 'tarjeta';
@@ -7871,6 +7877,9 @@ async function buildAnnualPDF(state, year) {
       `<option value="${m.id}">${m.icon} ${m.label}</option>`
     ).join('');
     if (currentValue) select.value = currentValue;
+    if (!select.value && select.options.length) select.selectedIndex = 0;   // el método guardado ya no existe
+    // Llenar la lista no dispara 'change': sin esto quedaba "Tarjeta de crédito" elegida y el campo del bolsillo a la vista
+    if (syncPaymentFields && select.value !== currentValue) syncPaymentFields();
 
     // Filtro
     const filterSel = document.getElementById('tx-filter-method');
